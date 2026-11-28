@@ -14,6 +14,7 @@
 //   key <k>         post key down+up; k = esc|enter|space|back or a virtual-key number
 //   type <text>     post the rest of the line as typed characters (WM_CHAR)
 //   wait <ms>       do nothing for N milliseconds
+//   focus 0|1       post the window's focus being lost / got back (the desktop's focus is left alone)
 //   release         stop overriding; the real cursor takes over again
 namespace bw::input {
 
@@ -30,9 +31,10 @@ void stop_typing();  // drops them
 // Live cursor/buttons from the VR controllers (game thread). The cursor override is shared with
 // the script's "pos"; a script "release" doesn't stop the VR cursor.
 void set_vr_cursor(bool on, long x, long y);
+bool vr_cursor(long& x, long& y);  // the VR cursor (false: off)
 void vr_button(bool right, bool down);
-// A click on a menu with the laser: is the game's window in front (if not, it is brought to the
-// front: clicks on the menus sometimes did nothing, playtest 2026-11-04), and the cursor's state, logged.
+// A click on a menu with the laser: whether the game's window is in front, and the cursor's state, logged
+// (at most every 5 s; each click's outcome is logged by ui/menu_input.cpp).
 void menu_click_check(long laser_x, long laser_y);
 
 }  // namespace bw::input

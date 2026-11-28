@@ -3,12 +3,18 @@
 #include <windows.h>
 
 #include <MinHook.h>
+#include <float.h>
 
+#include <algorithm>
 #include <cstdio>
+#include <sstream>
 #include <string>
+#include <vector>
 
 #include "control/input_inject.h"
+#include "control/vr_hand.h"
 #include "core/audio_balance.h"
+#include "core/audio_meter.h"
 #include "core/audio_stop.h"
 #include "core/load_trace.h"
 #include "core/exe_check.h"
@@ -80,6 +86,79 @@ std::string take_request_text(const wchar_t* name) {
     return text;
 }
 
+// Timed commands for the harness (stereo.req "after <ms> <command>": run that many ms after the
+// request was read, at a frame's end): requests are read only every 10 frames, and two sent close
+// together overwrite each other, so a quick click (trigger down, 50 ms, up) is sent as one request.
+// "stall <ms> <s>": every frame waits that long, for s seconds (the game busy; harness only).
+// (Kept in the counter's own ticks: the game's Direct3D runs the x87 FPU at single precision, and
+// seconds since the computer started, near 1.2 million after two weeks, came out in 1/8 s steps.)
+struct Scheduled {
+    LONGLONG due;
+    unsigned seq;
+    std::string line;
+};
+std::vector<Scheduled> g_scheduled;
+unsigned g_scheduled_seq = 0;
+LONGLONG g_stall_until = 0;
+DWORD g_stall_ms = 0;
+
+LONGLONG ticks_now() {
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return now.QuadPart;
+}
+LONGLONG ticks_of_ms(double ms) { return LONGLONG(ms * 0.001 * double(g_freq.QuadPart)); }
+
+void run_command(const std::string& line) {
+    std::istringstream in(line);
+    std::string k;
+    in >> k;
+    if (k == "after") {
+        double ms = 0;
+        in >> ms;
+        std::string rest;
+        std::getline(in >> std::ws, rest);
+        if (!rest.empty()) g_scheduled.push_back({ticks_now() + ticks_of_ms(ms), g_scheduled_seq++, rest});
+    } else if (k == "stall") {
+        double s = 0;
+        in >> g_stall_ms >> s;
+        g_stall_until = ticks_now() + ticks_of_ms(s * 1000.0);
+        BWLOG("harness: every frame waits %lu ms for %.1f s", g_stall_ms, s);
+    } else if (k == "input") {  // (an input script's line: input.req's, timed)
+        std::string rest;
+        std::getline(in >> std::ws, rest);
+        input::queue_script(rest + "\n");
+    } else if (k == "fpu") {  // (the x87 FPU's precision on the game's thread, and what it does to a clock in seconds)
+        const unsigned cw = _control87(0, 0);
+        const LONGLONG a = ticks_now();
+        Sleep(3);
+        const LONGLONG b = ticks_now();
+        volatile double fa = double(a), fb = double(b), ff = double(g_freq.QuadPart);
+        const double sa = fa / ff, sb = fb / ff;
+        BWLOG("harness: x87 precision %s (control word %08X); 3 ms apart, the counter's seconds %.6f and %.6f (%.3f ms apart)",
+              (cw & _MCW_PC) == _PC_24 ? "24 bits (single)" : (cw & _MCW_PC) == _PC_53 ? "53 bits (double)" : "64 bits", cw, sa, sb, (sb - sa) * 1000.0);
+        double h[6];
+        for (int i = 0; i < 6; ++i) h[i] = hand::clock_probe(), Sleep(4);
+        BWLOG("harness: the hand's clock 4 ms apart: %.4f %.4f %.4f %.4f %.4f %.4f", h[0], h[1], h[2], h[3], h[4], h[5]);
+        const double h0 = hand::clock_probe(), h1 = h0 + 0.01;
+        BWLOG("harness: the hand's clock plus 10 ms: %.4f -> %.4f (%.1f ms)", h0, h1, (h1 - h0) * 1000.0);
+    } else {
+        stereo::apply_command(line);
+    }
+}
+
+void run_scheduled() {
+    if (g_scheduled.empty()) return;
+    const LONGLONG now = ticks_now();
+    std::vector<Scheduled> due;
+    for (size_t i = 0; i < g_scheduled.size();) {
+        if (g_scheduled[i].due <= now) due.push_back(g_scheduled[i]), g_scheduled.erase(g_scheduled.begin() + ptrdiff_t(i));
+        else ++i;
+    }
+    std::sort(due.begin(), due.end(), [](const Scheduled& a, const Scheduled& b) { return a.due != b.due ? a.due < b.due : a.seq < b.seq; });
+    for (const Scheduled& s : due) run_command(s.line);
+}
+
 void poll_control(void* device) {
     // input.req: an input script (see control/input_inject.h)
     std::string script = take_request_text(L"input.req");
@@ -93,7 +172,7 @@ void poll_control(void* device) {
         if (end == std::string::npos) end = stereo_cmds.size();
         std::string line = stereo_cmds.substr(start, end - start);
         while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
-        stereo::apply_command(line);
+        run_command(line);
         start = end + 1;
     }
 
@@ -129,6 +208,8 @@ void on_frame_end() {
     trace::end_frame(device, g_frame);
 
     if (g_frame % 10 == 0) poll_control(device);
+    run_scheduled();
+    if (g_stall_ms && ticks_now() < g_stall_until) Sleep(g_stall_ms);
     input::tick();
 
     if (g_live_ms > 0 && device && seconds_since(g_last_live) * 1000.0 >= g_live_ms) {
@@ -345,6 +426,7 @@ LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep) {
 
 }  // namespace
 
+unsigned frame_number() { return g_frame; }
 void set_flip_every(int n) { g_flip_every = n < 1 ? 1 : n; }
 
 void init() {
@@ -384,6 +466,7 @@ void init() {
     mipmaps::configure();
     audio::install();
     audio_stop::install();
+    audio_meter::install_ds_trace();
     load_trace::install();
     bool ok = hook(sym::DSETUP_DirectXSetupGetVersion, reinterpret_cast<void*>(&get_dx_version_detour),
                    reinterpret_cast<void**>(&o_get_dx_version), "DirectXSetupGetVersion thunk");

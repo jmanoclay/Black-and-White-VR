@@ -111,6 +111,20 @@ void run(const std::string& line) {
         std::string rest;
         std::getline(in >> std::ws, rest);
         type_text(std::wstring(rest.begin(), rest.end()), 0);
+    } else if (cmd == "focus") {
+        // focus 0|1: the messages of the window losing or getting back the focus, as the game sees them
+        // (it lets go of the mouse's buttons and its keys as it loses it); the desktop's focus is left alone.
+        int on = 1;
+        in >> on;
+        if (HWND h = game_window()) {
+            if (on) {
+                PostMessageW(h, WM_ACTIVATEAPP, TRUE, 0);
+                PostMessageW(h, WM_SETFOCUS, 0, 0);
+            } else {
+                PostMessageW(h, WM_KILLFOCUS, 0, 0);
+                PostMessageW(h, WM_ACTIVATEAPP, FALSE, 0);
+            }
+        }
     } else if (cmd == "wait") {
         ULONGLONG ms = 0;
         in >> ms;
@@ -180,6 +194,11 @@ void set_vr_cursor(bool on, long x, long y) {
     InterlockedExchange(&g_vr_override, on ? 1 : 0);
 }
 
+bool vr_cursor(long& x, long& y) {
+    x = g_x, y = g_y;
+    return g_vr_override != 0;
+}
+
 void vr_button(bool right, bool down) { post_button(down, right); }
 
 void menu_click_check(long laser_x, long laser_y) {
@@ -189,19 +208,18 @@ void menu_click_check(long laser_x, long laser_y) {
     GetCursorPos(&real);
     if (h) ScreenToClient(h, &real);
     const bool front = h && fg == h;
-    bool brought = false;
-    if (h && !front) {
-        brought = SetForegroundWindow(h) != FALSE;
-        if (!brought) BringWindowToTop(h);
-    }
+    // (The window isn't brought to the front any more: the menus take the laser's clicks with it behind another (the
+    // harness's stress test, 2026-11-27; in the playtests it was always behind, and never could be), and brought in
+    // front of the desktop's work it took a real mouse's click there as one on the menu.)
     static ULONGLONG logged_at = 0;
-    if (!front || GetTickCount64() - logged_at > 5000) {
+    if (GetTickCount64() - logged_at > 5000) {
         logged_at = GetTickCount64();
+        // (The window in front by its class, not its title: a title can be anything of the player's.)
         wchar_t title[64] = L"";
-        if (fg) GetWindowTextW(fg, title, 64);
-        BWLOG("input: a menu click: the game's window %s%s (in front: '%ls'); cursor override %ld at (%ld, %ld), the laser at (%ld, %ld), "
-              "the real mouse at (%ld, %ld)", front ? "in front" : "NOT in front", front ? "" : brought ? ", brought to the front" : ", could not be brought to the front",
-              title, long(g_vr_override), long(g_x), long(g_y), laser_x, laser_y, long(real.x), long(real.y));
+        if (fg) GetClassNameW(fg, title, 64);
+        BWLOG("input: a menu click: the game's window %s (in front: a '%ls' window); cursor override %ld at (%ld, %ld), the laser at (%ld, %ld), "
+              "the real mouse at (%ld, %ld)", front ? "in front" : "behind another", title, long(g_vr_override), long(g_x), long(g_y), laser_x, laser_y,
+              long(real.x), long(real.y));
     }
 }
 

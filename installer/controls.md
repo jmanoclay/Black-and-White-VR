@@ -17,7 +17,7 @@ Your main hand (the right, unless you change it in the game menu's VR Options) i
 ## The god hand
 | Control | Does |
 |---|---|
-| Trigger held, or the grip | Pick up what your palm touches, or what is on the ground just below the hand. Things flying past can be caught. What the hand would pick up or act on lights up. |
+| Trigger held, or the grip | Pick up what your palm touches, or what is on the ground just below the hand. A grip just as your palm sweeps past still takes it. Things flying past can be caught. What the hand would pick up or act on lights up. |
 | Gravity gloves: point an open hand at something out of reach, grip, then flick your hand back | Warm motes rise around what you point at (a villager, an animal, a rock, a tree, even something flying). Grip to lock on, flick back, and it flies to your hand. Only things in view and in your influence. On or off in VR Options. |
 | Let go | Put it down. High above the ground it falls. A tree held roughly upright is stood up straight and planted where it lands, from up to 12 m above the ground (the hand shows "Plant"); held sideways, or from higher, it falls over. With a fast swing it's thrown, at your hand's speed. A hand that has stopped doesn't throw. |
 | Carry a grown villager over a field, a tree or a building | Soft motes drift down to a pool of light, in the colour of the job it will take. Let go there to make it a disciple. |
@@ -66,9 +66,9 @@ Your main hand (the right, unless you change it in the game menu's VR Options) i
 |---|---|
 | Starting a new game | A **Welcome to VR** page comes first: turning, teleport, the comfort vignette, your main hand, move speed, and recentering. Continue goes on to the game. |
 | Other hand's A | The game's menu. Its **VR Options** tab: smooth or snap turning, the snap angle, turn speed, the comfort vignette, teleport movement, the gravity gloves, the other hand grabbing too, move speed, left-handed play, the two-hand grab, throw strength, and Recenter view. |
-| Laser on a menu or the cinema screen | The laser is the mouse; the trigger clicks. |
+| Laser on a menu or the cinema screen | The laser is the mouse; the trigger clicks. On the game's menus, a tick and a light buzz as the laser comes onto a button. |
 | In a cutscene | The game moves the hand. The trigger skips. |
 | The opening splash | The trigger skips it. |
-| A caption that stays on screen | The trigger continues (the prompt sits on the caption). |
+| A line that waits for your click | "trigger - continue" shows under it; the trigger continues. |
 | Choosing your creature | Trigger tap on a creature to pick it; tap it again to choose it. |
 | Other hand's B | Something looks wrong? This saves a snapshot (pictures and the log) in bwvr\captures to send with a bug report. |

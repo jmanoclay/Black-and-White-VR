@@ -140,7 +140,7 @@ Black & White isn't sold digitally; players have the 2001 CD (v1.00, with SafeDi
     `src\SelfUpdate.cs`; test with `--cli self-update <feed> <marker>` and a local feed.
 - **A local feed** for testing: `folder:<path>` (a folder with `releases.json` and the zips) via
   the `BWVR_FEED` environment variable (or `Feed` in `%LOCALAPPDATA%\BWVR\settings.json`).
-- **Making a release** (0.3.1 was made this way on 2026-11-13 from main at 1b6d59a, 0.3.0 on 2026-11-08 from c7fbcb9, 0.2.4 on 2026-11-04 from e7f145f, 0.2.3 on 2026-11-02 from d745572, 0.2.2 from 3d1d804, 0.2.1 from 615e625, 0.2.0 from 1e7a44a; 0.1.0 on 2026-11-01 from fbaecad, before
+- **Making a release** (0.4.1 was made this way on 2026-11-28 from main at 5ca26cf, with installer 1.0.20; 0.4.0 on 2026-11-27 from d490b71, with installer 1.0.19, and installer 1.0.20 added to it the same day; 0.3.1 on 2026-11-13 from 1b6d59a, 0.3.0 on 2026-11-08 from c7fbcb9, 0.2.4 on 2026-11-04 from e7f145f, 0.2.3 on 2026-11-02 from d745572, 0.2.2 from 3d1d804, 0.2.1 from 615e625, 0.2.0 from 1e7a44a; 0.1.0 on 2026-11-01 from fbaecad, before
   player builds existed: it still has the developer features):
   1. Build from a committed state, not a working copy with other sessions' edits: e.g.
      `git worktree add --detach ..\BW_VR_Mod_release <commit>`, then **`tools\build.ps1 -Player`**

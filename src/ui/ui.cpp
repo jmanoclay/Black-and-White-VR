@@ -735,6 +735,33 @@ bool help_line_clickable() {
     if (!hs || IsBadReadPtr(hs + 0x57C, 8)) return true;
     return *reinterpret_cast<const int*>(hs + 0x580) == 0;
 }
+// Does the line wait for a click? The flat game shows its own click icon under a line (HelpSystem::Draw3D makes the
+// KMIcon at +0x24) only while the line is "kept longer" (+0x57C, mode 1), and a click lets it go (ProcessInterface
+// clears +0x57C). An ordinary line (mode 0) counts as read once its voice is done (IsTextRead, 0x5C64E0, what a
+// script's "wait until read" asks: GScript::TextRead) and goes by itself; a click does nothing to it, or in a dialogue
+// (+0x45E8 and +0x45EC) cuts its voice short. In the playtests since 2026-11-08 every line left up 3 s was such an
+// ordinary one, and each showed "trigger - continue": tips such as "Keep your hand over Creature to find out what he
+// is thinking.", and the friendly god's "Increase your power by impressing Lethys's villagers" (player, 2026-11-05).
+bool help_line_waits_for_click() {
+    void* game = game::game_instance();
+    const char* hs = game ? game::game_field<const char*>(game, 0x25005C) : nullptr;
+    if (!hs || IsBadReadPtr(hs + 0x57C, 8)) return false;
+    return *reinterpret_cast<const int*>(hs + 0x57C) != 0 && *reinterpret_cast<const int*>(hs + 0x580) == 0;
+}
+// (For the log: the line's voice done (read), and a dialogue in control.)
+bool help_line_read() {
+    void* game = game::game_instance();
+    void* hs = game ? game::game_field<void*>(game, 0x25005C) : nullptr;
+    if (!hs || IsBadReadPtr(static_cast<char*>(hs) + 0x57C, 8)) return true;
+    return reinterpret_cast<int(__thiscall*)(void*)>(0x5C64E0)(hs) != 0;
+}
+bool help_dialogue() {
+    void* game = game::game_instance();
+    const char* hs = game ? game::game_field<const char*>(game, 0x25005C) : nullptr;
+    if (!hs || IsBadReadPtr(hs + 0x45E8, 8)) return false;
+    return *reinterpret_cast<const int*>(hs + 0x45E8) != 0 && *reinterpret_cast<const int*>(hs + 0x45EC) != 0;
+}
+bool g_continue_old_rule = false;  // (ui continue_old 1: as before 2026-11-27, any clickable line a script waits on)
 int help_line_mode() {
     void* game = game::game_instance();
     const char* hs = game ? game::game_field<const char*>(game, 0x25005C) : nullptr;
@@ -1176,6 +1203,7 @@ void __cdecl click_noise_detour() {
     ++g_click_noises;
     o_click_noise();
 }
+unsigned click_noises() { return g_click_noises; }
 // The sun's glare (fn_0086BB60, from LH3DRender::FinishFrame: the yellow glow about the sun, drawn
 // flat on the screen) is placed where the sun would be for the camera without its roll: with the
 // head tilted it stood off the sun's disc, and went "all over the place" as the head turned and nodded
@@ -1296,6 +1324,7 @@ bool install_hooks() {
                       reinterpret_cast<void**>(&o_text_read)) != MH_OK)
         BWLOG("ui: could not hook GScript::TextRead (the continue prompt shows on every caption left up)");
     debug_menu_install();
+    menu_input_install();
     if (MH_CreateHook(reinterpret_cast<void*>(kDrawTextRaw), reinterpret_cast<void*>(&draw_text_raw_detour),
                       reinterpret_cast<void**>(&o_draw_text_raw)) != MH_OK) {
         BWLOG("ui: could not hook GatheringText::DrawTextRaw");
@@ -1433,7 +1462,15 @@ void place_gesture_panel(const hand::WorldFrame& world, const vr::Pose& head) {
     g_items_last.swap(g_items_now);
     g_items_now.clear();
     hand::NearHand nh;
-    const bool tracked = !g_cinema && hand::second_hand(nh);
+    // (Not under one of the game's menus: the icons stayed up over the left hand, hidden there, under the pause
+    // menu; player, 2026-11-28. Gone at once as a menu opens.)
+    const bool menu = menu_open();
+    const bool tracked = !g_cinema && !menu && hand::second_hand(nh);
+    if (menu && gp.up) {
+        gp.up = false, gp.logged = false;
+        static int told = 0;
+        if (told++ < 3) BWLOG("ui: the gesture icons hidden: a menu is up");
+    }
     const float palm_up = tracked ? vr::normalize(nh.y).y : -1.0f;
     // The palm turned toward the eyes counts as up too: held up to be read, a palm tilted toward the
     // face was near the thresholds, and the panel went and came back with small turns of the hand
@@ -1760,13 +1797,14 @@ void draw_overlays() {
     const Screen& sc = g_screen;
     const bool left_up = g_continue_after_s > 0 && g_band_seen_last && g_caption_since > 0 && now_s() - g_caption_since > g_continue_after_s &&
                          sc.valid && sc.last_text[2] > sc.last_text[0];
-    g_continue_up = left_up && help_line_clickable() && script_waits_for_read();
+    g_continue_up = left_up && (g_continue_old_rule ? help_line_clickable() && script_waits_for_read() : help_line_waits_for_click());
     if (left_up) {
         static double logged_mode_since = -1;
         if (logged_mode_since != g_caption_since) {
             logged_mode_since = g_caption_since;
-            BWLOG("ui: a caption up %.0f s: the game's line mode %d, a script %s for it to be read (%s)", g_continue_after_s, help_line_mode(),
-                  script_waits_for_read() ? "waits" : "doesn't wait", g_continue_up ? "the prompt" : "no prompt");
+            BWLOG("ui: a caption up %.0f s: the game's line mode %d (%s; its voice %s%s), a script %s for it to be read (%s)", g_continue_after_s,
+                  help_line_mode(), help_line_waits_for_click() ? "waits for a click" : "goes by itself", help_line_read() ? "done" : "not done",
+                  help_dialogue() ? ", a dialogue" : "", script_waits_for_read() ? "waits" : "doesn't wait", g_continue_up ? "the prompt" : "no prompt");
         }
     }
     if (g_continue_up) g_continue_seen_at = now_s();
@@ -1886,6 +1924,10 @@ bool command(const std::string& k, std::istringstream& in) {
     else if (what == "hint_delay") in >> g_set.hint_delay >> g_set.hint_fade;
     else if (what == "click_noises") BWLOG("ui: the menus' tick sound played %u times", g_click_noises);
     else if (what == "continue_prompt") in >> g_continue_after_s;
+    else if (what == "continue_old") in >> g_continue_old_rule;
+    else if (what == "continue_state")
+        BWLOG("ui: the line: mode %d, waits for a click %d, its voice done %d, a dialogue %d, a script waiting %d; the prompt %d",
+              help_line_mode(), help_line_waits_for_click(), help_line_read(), help_dialogue(), script_waits_for_read(), continue_prompt_up());
     else if (what == "info_hints") in >> g_set.info_hints;
     else if (what == "caption_scale") in >> g_set.caption_scale >> g_set.caption_view_deg;
     else if (what == "status_scale") in >> g_set.status_scale;
@@ -1895,7 +1937,14 @@ bool command(const std::string& k, std::istringstream& in) {
               g_band_seen_last, (unsigned long long)g_caption_hash_last, g_caption_since > 0 ? now_s() - g_caption_since : -1.0,
               g_screen.last_text[0], g_screen.last_text[1], g_screen.last_text[2], g_screen.last_text[3], g_caption_last[0], g_caption_last[1],
               g_caption_last[2], g_caption_last[3], caption_scale(), g_caption_mid_y);
+    else if (what == "continue_force") {  // (debug: the line up now kept until clicked, as a script's line in mode 1 is)
+        void* game = game::game_instance();
+        char* hs = game ? game::game_field<char*>(game, 0x25005C) : nullptr;
+        if (hs && !IsBadWritePtr(hs + 0x57C, 8)) *reinterpret_cast<int*>(hs + 0x57C) = 1, *reinterpret_cast<int*>(hs + 0x580) = 0;
+        BWLOG("ui: the line up now kept until clicked (debug)");
+    }
     else if (debug_menu_command(what, in)) return true;
+    else if (menu_input_command(what, in)) return true;
     else return save_name_command(what, in);
     return true;
 }

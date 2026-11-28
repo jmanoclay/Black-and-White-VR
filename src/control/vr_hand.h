@@ -73,7 +73,8 @@ void update(const vr::Controller ctl[2], const WorldFrame& wf, const EyeView& pi
 // controller's underside), x completes it; `pos` is where the wrist goes.
 // The fingers: the game's own animation, or a pose recorded from it (open: the hand hovering;
 // fist: the hand holding the land), drawn whatever the game's hand is doing.
-enum class HandPose { kGame, kOpen, kFist, kPoint };  // (kPoint: the index finger out, drawing a gesture)
+// (kPoint: the index finger out, drawing a gesture; kHold: closed round what the hand holds, grab_fingers)
+enum class HandPose { kGame, kOpen, kFist, kPoint, kHold };
 struct NearHand {
     HandPose pose = HandPose::kGame;
     float blend = 0;
@@ -134,6 +135,23 @@ bool in_flight(const void* obj3d, float* matrix);
 bool prehold_draw(const void* obj3d, float* matrix);
 // The game holding a thing it hasn't named yet (it names the last thing it held meanwhile): its "held" is stale.
 bool held_unnamed();
+// Every grip traced (hands grip_trace): the 3D object the trace follows (null: none), and its matrix as drawn in the
+// left eye, from stereo's drawing.
+const void* grip_trace_object();
+void grip_trace_drawn(const void* obj3d, const float* matrix);
+// A thing being picked up, easing from where it lay into the hand ([hands] grab_ease_ms): its matrix as it
+// would be drawn now, made the eased one; false when it isn't easing (the matrix left as it is).
+bool grab_ease(const void* obj3d, float* matrix);
+// A rock the game holds: its rows turned to the turn it came into the hand with, in the hand's axes, its
+// sizes kept ([hands] grab_keep_turn). False when not kept.
+bool held_turn(const void* obj3d, float* matrix, bool take = false);  // (take: none kept yet, take it now)
+// The thing drawn at the palm as it comes into the hand (the pick-up's), or null.
+const void* prehold_obj3d();
+int prehold_kind();
+const void* prehold_thing();  // (the game's thing coming into the hand, or null)  // (its kind in the hand: 1 a person or animal, 3 a rock or small thing, 4 a tree; 0 else or none)
+// The side of the hand that was up as the thing came into it (+1 or -1; 0: not known), for its "up" in the hand.
+float grab_up_sign(const void* obj3d);
+const void* grip_trace_thing();  // (the thing the grip being traced is on, or null)
 // What the hand would act on is lit up: how much brighter its 3D object is drawn (0: not this one); and
 // that it was, this frame.
 float glow_scale(const void* obj3d, const void* object);
@@ -176,6 +194,8 @@ bool tree_falls_if_let_go();
 // lands on the land; false when the laser isn't on the land.
 bool laser_anchor(vr::Vec3& point);
 double last_tap_at();  // when the trigger last tapped something (now_s() clock)
+double clock_probe();  // (debug: the hand's clock, now_s(), as its callers see it)
+void menu_tick(float amplitude);  // a short buzz in the hand that points (the laser on a menu's button)
 bool take_feedback_request();
 // The game object the grip would take now (to light it up), and by how much; null: nothing.
 void* highlight_target(float& amount);  // the other hand's B was pressed since the last call (a feedback snapshot)

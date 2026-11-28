@@ -37,6 +37,7 @@ namespace bw::stereo {
 
 bool install_saving_hook();  // (below)
 bool install_disciple_hook();  // (below)
+bool tree_place(const void* obj3d, float* m, int kind = 4);  // (below: a tree in the hand by its base; a scaffold, 5)
 extern float g_disciple_scale;  // (below)
 extern int g_disciple_log;
 extern int g_disciple_force;
@@ -360,6 +361,7 @@ std::unordered_map<const void*, TreeSeen> g_trees_left;
 unsigned g_trees_differ = 0, g_trees_compared = 0;  // since the last report
 int g_tree_alpha_log = 0;  // debug (stereo tree_alpha_log N): N trees drawn faded, with their distance
 int g_burst_both = 0;  // debug: bursts save the right eye too
+int g_mock_hz = 0;  // debug: the harness held to this many frames a second (stereo "mock_hz N")
 float g_drop_test_offset = 0;  // debug (stereo drop_test_offset y): the held/released thing raised in the right eye at AddForDrawing
 int g_drop_log = 0;  // debug (stereo drop_log N): for N frames, where each eye draws the held thing and the one let go of
 void* held_object_3d();
@@ -481,6 +483,111 @@ int __cdecl light_detour(float* place, uint32_t* colour, uint32_t* other) {
     return r;
 }
 void add_for_drawing_inner(void* g3d, void* object, void* ret);
+// A thing being picked up, drawn where the mod puts it (at the palm before the game has it, easing into
+// the hand): the renderer reads a thing's matrix (+0x14) as it draws, after the game has handed
+// everything over in the eye's pass, so the matrix is put back after the pass (late), not as soon as
+// it is handed over: put back at once, the thing was drawn where the game had it, on the ground, until
+// the game's own pick-up brought it up into its hand, about 0.25 s after the grip at 120 Hz (harness
+// bursts, 2026-11-27). And the game's hand (CHand::UpdateHeldObject, later in the pass) puts what it is
+// taking back where the game has it, the frame before it holds it: what the mod wants drawn is put back
+// on it then (a frame on the ground). (debug: stereo "draw_restore_late 0": put back at once, as 0.4.0)
+struct DrawRestore {
+    float* m;
+    float own[12];  // (the game's own, put back after the pass)
+    float want[12];  // (what the mod has it drawn with)
+};
+std::vector<DrawRestore> g_draw_restore;
+int g_draw_restore_late = 1;
+bool g_eye_process = false;  // (inside the game's drawing of an eye)
+bool late_restore() { return g_draw_restore_late && g_eye_process; }
+// m, the game's own (own) to put back after the pass, is drawn as it is now.
+void keep_for_later(float* m, const float* own) {
+    for (DrawRestore& r : g_draw_restore)
+        if (r.m == m) {  // (the first kept in a pass is the game's own)
+            memcpy(r.want, m, sizeof(r.want));
+            return;
+        }
+    DrawRestore r;
+    r.m = m;
+    memcpy(r.own, own, sizeof(r.own));
+    memcpy(r.want, m, sizeof(r.want));
+    g_draw_restore.push_back(r);
+}
+// After the game's hand has put things in its hand: one it put back where the game has it (now its
+// own) is drawn as the mod wants. (Not the held thing: its place in the hand is the mod's, just after.)
+void keep_wanted(const void* held) {
+    for (DrawRestore& r : g_draw_restore) {
+        if (reinterpret_cast<const char*>(r.m) - 0x14 == static_cast<const char*>(held) || !memcmp(r.m, r.want, sizeof(r.want))) continue;
+        memcpy(r.own, r.m, sizeof(r.own));
+        memcpy(r.m, r.want, sizeof(r.want));
+    }
+}
+void put_back_kept() {
+    for (const DrawRestore& r : g_draw_restore) memcpy(r.m, r.own, sizeof(r.own));
+    g_draw_restore.clear();
+}
+// The grip trace's "drawn" is where the thing is at the pass's end, as the renderer draws it.
+bool g_trace_handed = false;
+// The held thing is handed over twice in a pass: where the game has it, then (after the game's hand has
+// put it in its hand, hand_held_detour) where the mod puts it, which is what is drawn. Only that one eases.
+bool g_held_placed_pass = false;
+// A thing coming into the hand that the game doesn't hand over in a pass (a person or animal, for about
+// 0.1 s as its hand goes from taking to holding, until it names it: neither as itself nor as its hand's;
+// harness 2026-11-28) is handed over by the mod as the game's hand puts things in it, with what it was last
+// handed over with: drawn at the palm, not gone for those frames.
+const void* g_prehold_add_g3d = nullptr;
+float g_prehold_game_pos[3] = {};  // (where the game has the thing coming into the hand, this pass)
+float g_prehold_game_m[12] = {};  // (... its matrix as the game has it)
+void* g_prehold_add_object = nullptr;
+bool g_prehold_handed_pass = false;
+// debug (stereo "order_log N"): for N left-eye passes from the next grip, the order in which the thing
+// gripped is handed over, put in the game's hand (CHand::UpdateHeldObject) and where it is at the pass's end.
+int g_order_log = 0;
+void order_log(const char* what, const void* g3d) {
+    if (g_order_log <= 0 || g_current_eye != 0 || !g3d) return;
+    const void* t = hand::grip_trace_object();
+    if (!t || t != g3d) return;
+    const float* m = reinterpret_cast<const float*>(static_cast<const char*>(g3d) + 0x14);
+    BWLOG("order: %s %p at (%.2f, %.2f, %.2f) x (%.2f, %.2f, %.2f)", what, g3d, m[9], m[10], m[11], m[0], m[1], m[2]);
+}
+// debug (order_log): models drawn by the generic mesh draw near a thing coming into the hand (or the palm),
+// each pass: where they are, where the game has the thing, and what points at them (once each).
+void near_prehold_log(const char* via, const void* obj) {
+    if (g_order_log <= 0 || g_current_eye != 0 || !obj || !hand::prehold_obj3d() || obj == hand::prehold_obj3d() || IsBadReadPtr(obj, 0x80)) return;
+    if (strcmp(via, "generic draw") != 0) return;
+    const float* m = reinterpret_cast<const float*>(static_cast<const char*>(obj) + 0x14);
+    const auto dist = [](const float* a, const float* b) { return std::sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2])); };
+    const float dg = dist(m + 9, g_prehold_game_pos);
+    hand::NearHand nh;
+    const bool have_palm = hand::near_hand(nh);
+    const float palm[3] = {nh.palm.x, nh.palm.y, nh.palm.z};
+    const float dp = have_palm ? dist(m + 9, palm) : 1e9f;
+    if (dg > 60.0f && dp > 60.0f) return;
+    const char* th = static_cast<const char*>(hand::prehold_thing());
+    const char* t3 = static_cast<const char*>(hand::prehold_obj3d());
+    static std::vector<const void*> told;
+    static const void* told_thing = nullptr;
+    if (told_thing != th) told_thing = th, told.clear();
+    if (std::find(told.begin(), told.end(), obj) == told.end()) {
+        told.push_back(obj);
+        char hits[256] = {};
+        size_t n = 0;
+        const auto scan = [&](const char* base, int size, const char* name) {
+            if (!base || IsBadReadPtr(base, size)) return;
+            for (int off = 0; off + 4 <= size; off += 4)
+                if (*reinterpret_cast<const void* const*>(base + off) == obj && n < sizeof(hits) - 24)
+                    n += snprintf(hits + n, sizeof(hits) - n, " %s+0x%X", name, off);
+        };
+        scan(th, 0x400, "thing");
+        scan(t3, 0x200, "model");
+        BWLOG("order: generic-drawn near the pick-up: %p vtable %p mesh %08X; pointed at by:%s", obj, *static_cast<void* const*>(obj),
+              *reinterpret_cast<const uint32_t*>(static_cast<const char*>(obj) + 0x7C), n ? hits : " none");
+    }
+    const float* tm = reinterpret_cast<const float*>(t3 + 0x14);
+    BWLOG("order: %p at (%.2f, %.2f, %.2f) x (%.2f, %.2f, %.2f); the game's place (%.2f, %.2f, %.2f) x (%.2f, %.2f, %.2f), handed this pass %d; the model now (%.2f, %.2f, %.2f); %.2f from the game's, %.2f from the palm",
+          obj, m[9], m[10], m[11], m[0], m[1], m[2], g_prehold_game_m[9], g_prehold_game_m[10], g_prehold_game_m[11], g_prehold_game_m[0], g_prehold_game_m[1],
+          g_prehold_game_m[2], g_prehold_handed_pass, tm[9], tm[10], tm[11], dg, dp);
+}
 void __fastcall add_for_drawing_detour(void* g3d, void* object) {
     // What the hand would act on, lit up: its light colour (+0x4C, the engine's lighting of it, ARGB;
     // a rock's about 70% white) raised as it is handed to the renderer, which takes it then, as it does
@@ -500,6 +607,35 @@ void __fastcall add_for_drawing_detour(void* g3d, void* object) {
 }
 void add_for_drawing_inner(void* g3d, void* object, void* ret) {
     if (g_wrist_draw_log > 0 && g_current_eye == 0 && g3d) log_near_wrist("AddForDrawing", g3d, 0);
+    if (g3d && g_current_eye >= 0 && g3d == hand::prehold_obj3d()) {
+        g_prehold_add_g3d = g3d, g_prehold_add_object = object, g_prehold_handed_pass = true;
+        memcpy(g_prehold_game_pos, static_cast<const char*>(g3d) + 0x14 + 36, sizeof(g_prehold_game_pos));
+        memcpy(g_prehold_game_m, static_cast<const char*>(g3d) + 0x14, sizeof(g_prehold_game_m));
+        static const void* told = nullptr;
+        if (told != g3d) told = g3d, BWLOG("stereo: the pick-up handed over by the game: model %p, with %p (the thing %p)", g3d, object, hand::prehold_thing());
+    }
+    near_prehold_log("AddForDrawing", g3d);
+    if (g_order_log > 0 && g_current_eye == 0 && g3d && object && object == hand::grip_trace_thing() && g3d != hand::grip_trace_object()) {
+        const float* m = reinterpret_cast<const float*>(static_cast<const char*>(g3d) + 0x14);
+        BWLOG("order: the thing handed over as another model %p (thing %p, from %p) at (%.2f, %.2f, %.2f)", g3d, object, ret, m[9], m[10], m[11]);
+    }
+    // (Drawn with the matrix at its +0x14 as it is now: a thing being picked up eases into the hand,
+    // grab_ease_ms, for this draw only (own: the game's own, when m is already changed; may_ease: false
+    // where the drawn place is another's, the right eye taking the left's or a throw's flight).)
+    const auto draw = [&](float* m, const float* own = nullptr, bool may_ease = true) {
+        float keep[12];
+        if (m) memcpy(keep, m, sizeof(keep));
+        const bool late = m && late_restore();
+        const bool eased = m && may_ease && g_current_eye >= 0 && hand::grab_ease(g3d, m);
+        if (eased && late) keep_for_later(m, own ? own : keep);
+        if (m && g_current_eye == 0 && g3d == hand::grip_trace_object()) {
+            if (late) g_trace_handed = true;
+            else hand::grip_trace_drawn(g3d, m);
+        }
+        order_log("handed over", g3d);
+        o_add_for_drawing(g3d, object);
+        if (eased && !late) memcpy(m, keep, sizeof(keep));
+    };
     if (g_current_eye >= 0 && g3d) {
         float* pm = reinterpret_cast<float*>(static_cast<char*>(g3d) + 0x14);
         float pre[12];
@@ -507,9 +643,11 @@ void add_for_drawing_inner(void* g3d, void* object, void* ret) {
         if (hand::prehold_draw(g3d, pre)) {  // (a tree on its way to the hand: drawn at the palm, left where it is)
             float own[12];
             memcpy(own, pm, sizeof(own));
+            const bool late = late_restore();
             memcpy(pm, pre, sizeof(pre));
-            o_add_for_drawing(g3d, object);
-            memcpy(pm, own, sizeof(own));
+            if (late) keep_for_later(pm, own);
+            draw(pm, own);
+            if (!late) memcpy(pm, own, sizeof(own));
             return;
         }
         const void* rel = hand::recent_release();
@@ -535,7 +673,7 @@ void add_for_drawing_inner(void* g3d, void* object, void* ret) {
             }
             if (g_current_eye == 0 && g3d == rel) g_blink.drawn = true, memcpy(g_blink.pos, m + 9, sizeof(g_blink.pos));
             if (g_current_eye == 1 && g_drop_test_offset != 0) m[10] += g_drop_test_offset, replaced = true;  // (debug)
-            o_add_for_drawing(g3d, object);
+            draw(m, own, !replaced && (g3d != held_object_3d() || g_held_placed_pass));
             if (g_drop_log > 0)
                 BWLOG("drops: eye %d draws %s %p at (%.2f, %.2f, %.2f): alpha %u%s", g_current_eye, g3d == rel ? "released" : "held",
                       g3d, m[9], m[10], m[11], *reinterpret_cast<const uint32_t*>(static_cast<char*>(g3d) + 0x4C) >> 24,
@@ -581,7 +719,7 @@ void add_for_drawing_inner(void* g3d, void* object, void* ret) {
         m[10] -= g_drop_test_offset;
         return;
     }
-    o_add_for_drawing(g3d, object);
+    draw(g3d ? reinterpret_cast<float*>(static_cast<char*>(g3d) + 0x14) : nullptr);
 }
 
 using HandMethodFn = void(__thiscall*)(void* hand);
@@ -814,10 +952,24 @@ void rotate_bone(float* m, const float q[3][3], const float* pivot) {
         for (int c = 0; c < 3; ++c) m[r * 3 + c] = q[c][0] * v[0] + q[c][1] * v[1] + q[c][2] * v[2] + (r == 3 ? pivot[c] : 0.0f);
     }
 }
+// The holding pose (grab_fingers): the fist's curl by this part, closed round what the hand holds.
+float g_hold_frac = 0.7f;  // stereo "hold_curl <part>"
+float g_hold[kPoseBones * 12] = {};
+bool g_hold_built = false;
+void build_curled(float* out, float frac);
 void build_fist() {
     g_fist_built = true;
-    memcpy(g_fist, g_poses.rel[int(hand::HandPose::kOpen)], sizeof(g_fist));
-    const auto curl = [](const int* chain, int n, const float* deg, int axis) {
+    build_curled(g_fist, 1.0f);
+}
+void build_hold() {
+    g_hold_built = true;
+    build_curled(g_hold, g_hold_frac);
+}
+void build_curled(float* out, float frac) {
+    memcpy(out, g_poses.rel[int(hand::HandPose::kOpen)], sizeof(g_fist));
+    const auto curl = [&](const int* chain, int n, const float* deg_full, int axis) {
+        float deg[3];
+        for (int j = 0; j < n; ++j) deg[j] = deg_full[j] * frac;
         for (int j = 0; j < n; ++j) {
             // About the wrist's x axis, turning z toward +y (the palm); the thumb about z, x toward +y.
             const float a = deg[j] * 3.14159265f / 180.0f, c = std::cos(a), sn = std::sin(a);
@@ -830,8 +982,8 @@ void build_fist() {
                 memcpy(q, m, sizeof(q));
             }
             float pivot[3];
-            memcpy(pivot, g_fist + chain[j] * 12 + 9, sizeof(pivot));
-            for (int k = j; k < n; ++k) rotate_bone(g_fist + chain[k] * 12, q, pivot);
+            memcpy(pivot, out + chain[j] * 12 + 9, sizeof(pivot));
+            for (int k = j; k < n; ++k) rotate_bone(out + chain[k] * 12, q, pivot);
         }
     };
     static const int fingers[4][3] = {{8, 9, 10}, {11, 12, 13}, {14, 15, 16}, {17, 18, 19}};
@@ -860,6 +1012,24 @@ void build_point() {
         memcpy(pivot, g_point + chain[j] * 12 + 9, sizeof(pivot));
         for (int k = j; k < 3; ++k) rotate_bone(g_point + chain[k] * 12, q, pivot);
     }
+}
+// How closed a pose's fingers are (0 the open hand, 1 the fist): its four fingertips' way from the open
+// hand's toward the fist's, on average (the grip trace: when the drawn fingers close after a grip).
+float g_drawn_closure = -1;  // (the god hand as last drawn, the left eye)
+float pose_closure(const float* rel) {
+    if (!g_poses.have[int(hand::HandPose::kOpen)]) return -1;
+    if (!g_fist_built) build_fist();
+    const float* open = g_poses.rel[int(hand::HandPose::kOpen)];
+    static const int tips[4] = {10, 13, 16, 19};
+    float sum = 0;
+    int n = 0;
+    for (int b : tips) {
+        const float *o = open + b * 12 + 9, *f = g_fist + b * 12 + 9, *c = rel + b * 12 + 9;
+        float dot = 0, ff = 0;
+        for (int k = 0; k < 3; ++k) dot += (c[k] - o[k]) * (f[k] - o[k]), ff += (f[k] - o[k]) * (f[k] - o[k]);
+        if (ff > 1e-12f) sum += dot / ff, ++n;
+    }
+    return n ? sum / float(n) : -1.0f;
 }
 // The bone as the pose has it, on the wrist `w` (bone 0 as it is now).
 // The game squashes its hand for a moment as it picks up or lets go (its axes 8% uneven for
@@ -893,8 +1063,10 @@ bool posed_bone(int idx, const float* w, float out[12]) {
         if (!g_poses.have[int(hand::HandPose::kOpen)]) return false;
         if (g_pose_now == hand::HandPose::kFist && !g_fist_built) build_fist();
         if (g_pose_now == hand::HandPose::kPoint && !g_point_built) build_point();
+        if (g_pose_now == hand::HandPose::kHold && !g_hold_built) build_hold();
         rel = (g_pose_now == hand::HandPose::kFist    ? g_fist
                : g_pose_now == hand::HandPose::kPoint ? g_point
+               : g_pose_now == hand::HandPose::kHold  ? g_hold
                                                       : g_poses.rel[int(hand::HandPose::kOpen)]) + idx * 12;
     }
     for (int r = 0; r < 4; ++r)
@@ -1061,6 +1233,7 @@ ThisFn o_shadow_update = nullptr;
 bool g_hand_shadow = true;
 int g_shadow_log = 0;  // debug (stereo shadow_log N): where the hand's shadow is cast from, N times
 void __fastcall shadow_update_detour(void* obj, void*) {
+    order_log("its shadow is updated", obj);
     const bool is_hand = g_hand_shadow && g_hand && obj == *reinterpret_cast<void**>(static_cast<char*>(g_hand) + 0x482C);
     float* bones = is_hand ? hand_bones() : nullptr;
     if (!bones) {
@@ -1205,8 +1378,26 @@ void __fastcall mesh_draw_detour(void* mesh, void*) {
                 if (!g_squashed) g_have_last_good = relative_pose(root, g_last_good);
             }
             decide_hand_xform(root);
+            if (!g_second_hand_pass && g_current_eye == 0) {
+                // (How closed the drawn fingers are: the pose's, or the game's own as drawn.)
+                static float cur[kPoseBones * 12];
+                const float* rel = nullptr;
+                if (g_poses.have[int(hand::HandPose::kOpen)]) {
+                    if (!g_fist_built) build_fist();
+                    if (!g_point_built) build_point();
+                    if (!g_hold_built) build_hold();
+                    rel = g_pose_now == hand::HandPose::kFist    ? g_fist
+                          : g_pose_now == hand::HandPose::kPoint ? g_point
+                          : g_pose_now == hand::HandPose::kHold  ? g_hold
+                          : g_pose_now == hand::HandPose::kOpen  ? g_poses.rel[int(hand::HandPose::kOpen)]
+                          : g_squashed && g_have_last_good       ? g_last_good
+                          : relative_pose(root, cur)             ? cur
+                                                                 : nullptr;
+                }
+                g_drawn_closure = rel ? pose_closure(rel) : -1.0f;
+            }
             if (g_pose_log > 0 && g_current_eye == 0) {
-                static const char* names[] = {"game", "open", "fist", "point"};
+                static const char* names[] = {"game", "open", "fist", "point", "hold"};
                 BWLOG("stereo: hand pose: %s hand %s (state %u)", g_second_hand_pass ? "other" : "god", names[int(g_pose_now)], g_hand_state_drawing);
                 if (g_second_hand_pass) --g_pose_log;
             }
@@ -1374,7 +1565,21 @@ struct LoopTrack {
 };
 LoopTrack g_loop_track;
 int g_leash_draw_log = 0;  // debug: log the next N draws of a leash mesh
+// A tree's root, drawn on it: its origin on the tree's (within 0.05 units) and its axes along the tree's.
+bool on_its_tree(const float* m, const float* t) {
+    const float dx = m[9] - t[9], dy = m[10] - t[10], dz = m[11] - t[11];
+    if (dx * dx + dy * dy + dz * dz > 0.05f * 0.05f) return false;
+    for (int r = 0; r < 2; ++r) {
+        const float* a = m + r * 3;
+        const float* b = t + r * 3;
+        const float la = std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]), lb = std::sqrt(b[0] * b[0] + b[1] * b[1] + b[2] * b[2]);
+        if (la < 1e-6f || lb < 1e-6f || (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) / (la * lb) < 0.995f) return false;
+    }
+    return true;
+}
+void near_prehold_log(const char* via, const void* obj);
 void __fastcall generic_draw_detour(void* obj, void*) {
+    near_prehold_log("generic draw", obj);
     float* m = static_cast<float*>(obj) + 0x14 / 4;  // 3x3 rows, then the position at +0x38
     if (g_wrist_draw_log > 0 && g_current_eye == 0 && !IsBadReadPtr(obj, 0x80))
         log_near_wrist("generic draw", obj, *reinterpret_cast<const uint32_t*>(static_cast<char*>(obj) + 0x7C));
@@ -1489,8 +1694,56 @@ void __fastcall generic_draw_detour(void* obj, void*) {
             }
         }
     }
+    // A loose tree's root (in flight or rolling) is a model of its own, drawn here, in each pass before the tree,
+    // with the tree's place and turn as the game has it then (its own size). Drawn at the palm as it comes into
+    // the hand, the tree left its root going on with the game's tree, in flight, until the game held it
+    // (playtests 2026-11-28f and g: "the root continues to fly where ... the rest of the physical tree would
+    // normally be flying until it snaps into the hand"). Nothing points at the root (what the eighth round took
+    // for its parent, +0x70, links every model: it matched by chance), so it is known by that place: a model
+    // drawn on the tree coming into the hand, as the game has it, is drawn where the tree will be drawn, at the
+    // palm, in its turn. (The seventh round compared it with the game's place in the pass before, which a
+    // falling tree leaves 0.3-0.7 units behind; harness 2026-11-28.)
+    float root_saved[12];
+    bool root_moved = false;
+    const char* tree3d = !moved && g_current_eye >= 0 && hand::prehold_kind() == 4 ? static_cast<const char*>(hand::prehold_obj3d()) : nullptr;
+    if (tree3d && obj != tree3d && !IsBadReadPtr(tree3d + 0x14, 48)) {
+        float* tm = reinterpret_cast<float*>(const_cast<char*>(tree3d) + 0x14);
+        const float* game = tm;  // (the tree as the game has it: its own, if the mod has drawn it already in this pass)
+        for (const DrawRestore& r : g_draw_restore)
+            if (r.m == tm) game = r.own;
+        if (on_its_tree(m, game)) {
+            float drawn[12];
+            bool have = false;
+            if (game != tm && memcmp(tm, game, sizeof(drawn))) {
+                memcpy(drawn, tm, sizeof(drawn)), have = true;  // (the tree drawn already: as it is now)
+            } else {
+                memcpy(drawn, game, sizeof(drawn));
+                have = hand::prehold_draw(tree3d, drawn);  // (where it will be drawn, as add_for_drawing_inner does)
+                if (have) hand::grab_ease(tree3d, drawn);
+            }
+            if (have) {
+                memcpy(root_saved, m, sizeof(root_saved));
+                for (int r = 0; r < 3; ++r) {
+                    const float len = std::sqrt(m[r * 3] * m[r * 3] + m[r * 3 + 1] * m[r * 3 + 1] + m[r * 3 + 2] * m[r * 3 + 2]);
+                    const float dl = std::sqrt(drawn[r * 3] * drawn[r * 3] + drawn[r * 3 + 1] * drawn[r * 3 + 1] + drawn[r * 3 + 2] * drawn[r * 3 + 2]);
+                    if (dl > 1e-9f)
+                        for (int c = 0; c < 3; ++c) m[r * 3 + c] = drawn[r * 3 + c] / dl * len;
+                }
+                m[9] = drawn[9], m[10] = drawn[10], m[11] = drawn[11];
+                root_moved = true;
+                static const void* told = nullptr;
+                if (told != obj) {
+                    told = obj;
+                    BWLOG("stereo: a tree's root (%p) drawn with the tree coming into the hand, %.2f units from where the game has it", obj,
+                          std::sqrt((root_saved[9] - m[9]) * (root_saved[9] - m[9]) + (root_saved[10] - m[10]) * (root_saved[10] - m[10]) +
+                                    (root_saved[11] - m[11]) * (root_saved[11] - m[11])));
+                }
+            }
+        }
+    }
     o_generic_draw(obj);
     if (moved) memcpy(m, saved, sizeof(saved));
+    if (root_moved) memcpy(m, root_saved, sizeof(root_saved));
 }
 int g_handinfo_pending = 0;  // debug: log hand state on the next N PrepareForDrawing calls
 int g_handtrace_left = 0;    // debug: one compact line per frame (hand vs cursor) for N frames
@@ -1582,6 +1835,9 @@ void after_region(const void* obj, uintptr_t r) {
 }
 int g_region_loop_log = 0;  // debug: log the loop's region checks (leash_draws N also sets it)
 uintptr_t loop_on_screen(const void* obj, uintptr_t r) {
+    // (The thing coming into the hand, drawn at the palm: on screen wherever the game still has it. Its
+    // place on the ground out of view, it wasn't handed over at all, and wasn't drawn at the palm either.)
+    if (!r && obj && g_current_eye >= 0 && obj == hand::prehold_obj3d()) return 1;
     if (!obj || obj != g_loop_obj || g_current_eye < 0 || !g_loop_follows_hand || !(hand::leash_in_hand_now() || g_loop_active)) return r;
     if (g_region_loop_log > 0) --g_region_loop_log, BWLOG("stereo: the loop's region check in eye %d: %u%s", g_current_eye, unsigned(r), r ? "" : " (kept on screen)");
     return r ? r : 1;
@@ -1600,6 +1856,7 @@ uintptr_t __fastcall region_sse_detour(void* box, void* obj) {
 }
 
 void __fastcall hand_prepare_detour(void* hand, void*) {
+    order_log("the game's hand prepares", hand::grip_trace_object());
     g_hand = hand;
     hand::set_game_hand(hand);
     hand::offer_at_palm();
@@ -1608,6 +1865,7 @@ void __fastcall hand_prepare_detour(void* hand, void*) {
         // distance: it must see its own value, not the eye pass's nearer plane.
         EngineNear near_plane;
         o_hand_prepare(hand);
+        order_log("the game's hand prepared", hand::grip_trace_object());
     }
     if (g_handtrace_left > 0 && g_current_eye <= 0) {
         --g_handtrace_left;
@@ -1704,12 +1962,24 @@ void held_track() {
 int g_flight_log = 0;  // debug (stereo flight_log N): the gloves' pull, N frames of its flight
 int g_held_log = 0;  // debug (stereo held_log N): the carried thing's place and axes in the palm's frame, N frames
 void __fastcall hand_held_detour(void* hand, void*) {
+    g_held_placed_pass = true;
+    // (Also one the game never handed over in the eye's pass, its place on the land out of view: a tree
+    // caught high up wasn't drawn at all until the game held it. AddForDrawing's second argument is the
+    // thing itself.)
+    if (const void* pre3d = hand::prehold_obj3d(); g_current_eye >= 0 && !g_prehold_handed_pass && pre3d && hand::prehold_thing()) {
+        static const void* told = nullptr;
+        if (told != pre3d) told = pre3d, BWLOG("stereo: the thing coming into the hand handed over by the mod (the game skipped it)");
+        add_for_drawing_inner(const_cast<void*>(pre3d), const_cast<void*>(hand::prehold_thing()), nullptr);
+    }
     if (g_current_eye > 0) {  // (the right eye: into the hand where the left eye's pass put it there)
         if (g_held_placed.moved && g_held_placed.obj3d && static_cast<void*>(held_object_3d()) == g_held_placed.obj3d)
             memcpy(static_cast<char*>(g_held_placed.obj3d) + 0x14, g_held_placed.m, sizeof(g_held_placed.m));
         return;
     }
+    order_log("before the game's hand puts it", hand::grip_trace_object());
     o_hand_held(hand);
+    order_log("the game's hand put it", hand::grip_trace_object());
+    if (late_restore()) keep_wanted(held_object_3d());
     if (g_current_eye == 0) g_held_placed = {};
     if (g_current_eye != 0 || !g_held_xf.on || !g_held_follow) return;
     if (hand::held_unnamed()) return;  // (the game's "held" is the last thing it held: left where it is)
@@ -1780,13 +2050,28 @@ void __fastcall hand_held_detour(void* hand, void*) {
     // (People and animals too, since 2026-11-01: the game's place had them in the fingers. Where each
     // sits, out from the palm, toward the fingers and up, is on the tuning panel: hand::held_place.)
     const int held_kind = hand::held_kind();
+    if (held_kind == 4 && hand::near_hand(nh)) {  // (a tree by its base: the panel's "Held tree" place)
+        static const void* told = nullptr;
+        if (told != obj3d) {
+            told = obj3d;
+            const vr::Vec3 ax[3] = {vr::normalize(nh.x), vr::normalize(nh.y), vr::normalize(nh.z)};
+            const vr::Vec3 d = vr::Vec3{m[9], m[10], m[11]} - nh.palm;
+            const float s = hand::rig_scale() * 0.01f;
+            BWLOG("stereo: a tree in the hand: the game's hold has its base %.0f cm out from the palm, %.0f toward the fingers, %.0f up",
+                  vr::dot(d, ax[1]) / s, vr::dot(d, ax[2]) / s, vr::dot(d, ax[0]) / s);
+        }
+        tree_place(obj3d, m, held_kind);
+    }
     const hand::HeldPlace hp = hand::held_place(held_kind);
-    if (((held_kind == 2 && g_set.miracle_on_palm) || ((held_kind == 1 || held_kind == 3) && hp.on)) && g_hand && hand::near_hand(nh) && nh.blend >= 0.5f) {
+    if (((held_kind == 2 && g_set.miracle_on_palm) || ((held_kind == 1 || held_kind == 3 || held_kind == 5) && hp.on)) && g_hand && hand::near_hand(nh) &&
+        nh.blend >= 0.5f) {
         using InfoFn = const char*(__thiscall*)(void*);
         const auto info_fn = reinterpret_cast<InfoFn>((*reinterpret_cast<void***>(obj3d))[0xF8 / 4]);
         const char* info = info_fn ? info_fn(obj3d) : nullptr;
         float c[3] = {0, 0, 0};
         if (info && !IsBadReadPtr(info + 0x18, 12)) memcpy(c, info + 0x18, sizeof(c));
+        if (held_kind == 3) hand::held_turn(obj3d, m);  // (a rock: its turn as it came into the hand, grab_keep_turn)
+        if (held_kind == 5) hand::held_turn(obj3d, m, true);  // (a scaffold: as the game first has it, kept)
         float off[3];  // (its middle from its origin, as drawn)
         for (int k = 0; k < 3; ++k) off[k] = c[0] * m[k] + c[1] * m[3 + k] + c[2] * m[6 + k];
         const vr::Vec3 ax[3] = {vr::normalize(nh.x), vr::normalize(nh.y), vr::normalize(nh.z)};
@@ -1806,7 +2091,8 @@ void __fastcall hand_held_detour(void* hand, void*) {
         if (settling) {  // (settling into the hand: the game's place followed)
             for (int k = 0; k < 3; ++k) spell_local[k] = vr::dot(mid - nh.palm, ax[k]);
             spell_thick = -1;
-            up_sign = ax[0].y >= 0 ? 1.0f : -1.0f;
+            const float kept_up = hand::grab_up_sign(obj3d);
+            up_sign = kept_up != 0 ? kept_up : ax[0].y >= 0 ? 1.0f : -1.0f;
             // Against the palm: its middle out along the palm's normal by its half-thickness that way
             // (its box, info +0x24 half-sizes, along its rows as drawn), less a little: the fingers
             // close on it. Its turn stays the game's.
@@ -1821,15 +2107,15 @@ void __fastcall hand_held_detour(void* hand, void*) {
                     most = std::max(most, vr::length(row) * h[r]);
                 }
                 // (A rock of any size: in the hand at once, sitting on the palm.)
-                const bool hand_sized = most <= (held_kind == 3 ? 2.0f : 0.25f) * hand::rig_scale();
+                const bool hand_sized = most <= (held_kind == 3 || held_kind == 5 ? 2.0f : 0.25f) * hand::rig_scale();
                 if (hand_sized) spell_local[0] = 0, spell_local[1] = 0, spell_local[2] = 0, spell_thick = thick;
                 static void* told = nullptr;
                 if (told != obj3d)
-                    told = obj3d, BWLOG("stereo: %s in the hand, %.2f units at most from its middle: %s", held_kind == 1 ? "a person or animal" : held_kind == 3 ? "a rock" : "a miracle",
+                    told = obj3d, BWLOG("stereo: %s in the hand, %.2f units at most from its middle: %s", held_kind == 1 ? "a person or animal" : held_kind == 3 ? "a rock" : held_kind == 5 ? "a scaffold" : "a miracle",
                                         most, hand_sized ? "held against the palm" : "too big: where the game holds it");
             }
         }
-        if (!settling || ((held_kind == 1 || held_kind == 3) && spell_thick >= 0)) {
+        if (!settling || ((held_kind == 1 || held_kind == 3 || held_kind == 5) && spell_thick >= 0)) {
             vr::Vec3 want = nh.palm + ax[0] * spell_local[0] + ax[1] * spell_local[1] + ax[2] * spell_local[2];
             if (spell_thick >= 0) {  // (the panel's values, live; "up" along the hand, so it stays put as the hand turns)
                 const float scale = hand::rig_scale();
@@ -2682,6 +2968,21 @@ void __fastcall process3d_detour(void* game, void*) {
             }
         }
     }
+    // debug (stereo "mock_hz N"): without a headset, frames held to N a second, as a headset's wait does
+    // (the harness otherwise runs some 700 a second, and the game's hand acts within a few ms of a grip
+    // there, not the 25 ms of a 120 Hz headset).
+    if (g_mock_hz > 0 && !vr::openvr::active()) {
+        static LARGE_INTEGER next{};
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        const LONGLONG period = g_freq.QuadPart / g_mock_hz;
+        if (next.QuadPart == 0 || now.QuadPart - next.QuadPart > period) next = now;
+        while (now.QuadPart < next.QuadPart) {
+            if (next.QuadPart - now.QuadPart > g_freq.QuadPart / 500) Sleep(1);
+            QueryPerformanceCounter(&now);
+        }
+        next.QuadPart += period;
+    }
     QueryPerformanceCounter(&g_fm.waited);
     EngineCamState base;
     base.save();
@@ -3075,7 +3376,18 @@ void __fastcall process3d_detour(void* game, void*) {
                 QueryPerformanceCounter(&r0);
                 if (one_pass) trace::begin_record();
                 trace::set_eye_pass(true);
+                g_eye_process = true;
+                g_trace_handed = false, g_held_placed_pass = false, g_prehold_handed_pass = false;
                 o_process3d(game);
+                g_eye_process = false;
+                if (e == 0 && g_trace_handed)
+                    if (const void* t = hand::grip_trace_object())
+                        hand::grip_trace_drawn(t, reinterpret_cast<const float*>(static_cast<const char*>(t) + 0x14));
+                if (e == 0 && g_order_log > 0 && hand::grip_trace_object()) {
+                    order_log("at the pass's end", hand::grip_trace_object());
+                    if (--g_order_log == 0) BWLOG("order: done");
+                }
+                put_back_kept();
                 trace::set_eye_pass(false);
                 if (one_pass) trace::end_record();
                 QueryPerformanceCounter(&r1);
@@ -3479,6 +3791,9 @@ void apply_command(const std::string& line) {
     else if (k == "tree_push_log") in >> g_tree_push_log;
     else if (k == "drop_log") in >> g_drop_log;
     else if (k == "burst_both") in >> g_burst_both;
+    else if (k == "draw_restore_late") in >> g_draw_restore_late;
+    else if (k == "order_log") in >> g_order_log;
+    else if (k == "mock_hz") in >> g_mock_hz;
     else if (k == "drop_test_offset") in >> g_drop_test_offset;
     else if (k == "temple_mouse_log") in >> g_temple_mouse_log;
     else if (k == "tree_alpha_log") in >> g_tree_alpha_log;
@@ -3510,7 +3825,8 @@ void apply_command(const std::string& line) {
     else if (k == "mip_levels") { int v = 4; in >> v; mipmaps::set_levels(v); }
     else if (k == "unsquash_hand") in >> g_set.unsquash_hand;
     else if (k == "pose_log") in >> g_pose_log;
-    else if (k == "fist") { for (float& d : g_fist_deg) in >> d; g_fist_built = false, g_point_built = false; }
+    else if (k == "fist") { for (float& d : g_fist_deg) in >> d; g_fist_built = false, g_point_built = false, g_hold_built = false; }
+    else if (k == "hold_curl") { in >> g_hold_frac; g_hold_built = false; }
     else if (k == "cutscene") in >> g_force_cutscene;
     else if (k == "cutscene_log") in >> g_cutscene_log;
     else if (k == "cutscene_screen") in >> g_set.cutscene_screen;
@@ -3880,6 +4196,89 @@ bool install_disciple_hook() {
 }
 
 // Was this 3D object drawn in the last frame's eye passes? (-1: nothing at all was: not known.)
+float drawn_hand_closure() { return g_drawn_closure; }
+// The hand's own hold for what it holds, as the held thing's place (hand_held_detour) has it, from m as the
+// game has the thing now: its turn the game's, turned onto the drawn hand; a person or animal, poo or a small
+// thing against the palm (rest_place); anything else (a tree) where the game has it from its wrist, onto the
+// drawn hand. For a thing coming into the hand from the grip: into its hold as the game takes it, not first
+// to a point out from the palm (playtest 2026-11-28c). False (m left) without the hand's transform.
+bool rest_place(const void* obj3d, float* m, int kind);  // (below)
+bool tree_place(const void* obj3d, float* m, int kind);  // (below)
+bool hold_place(const void* obj3d, float* m, int kind) {
+    if (!g_held_xf.on || !obj3d) return false;
+    const auto& q = g_held_xf.r;
+    const auto& u = g_held_xf.u;
+    float to[3] = {g_held_xf.to[0], g_held_xf.to[1], g_held_xf.to[2]};
+    hand::NearHand nh;
+    if (hand::near_hand(nh)) {
+        const float p[3] = {nh.pos.x, nh.pos.y, nh.pos.z};
+        for (int i = 0; i < 3; ++i) to[i] = g_held_xf.from[i] + (p[i] - g_held_xf.from[i]) * nh.blend;
+    }
+    const float raw[3] = {m[9] - g_held_xf.from[0], m[10] - g_held_xf.from[1], m[11] - g_held_xf.from[2]};
+    float local[3];  // (its place from the game's wrist, in the wrist's axes)
+    for (int i = 0; i < 3; ++i) local[i] = u[i][0] * raw[0] + u[i][1] * raw[1] + u[i][2] * raw[2];
+    float out[12];
+    for (int r = 0; r < 4; ++r) {
+        float v[3] = {m[r * 3], m[r * 3 + 1], m[r * 3 + 2]};
+        if (r == 3)
+            for (int c = 0; c < 3; ++c) v[c] = local[0] * u[0][c] + local[1] * u[1][c] + local[2] * u[2][c];
+        for (int c = 0; c < 3; ++c) {
+            const float rot = q[c][0] * v[0] + q[c][1] * v[1] + q[c][2] * v[2];
+            out[r * 3 + c] = r == 3 ? rot * g_held_xf.offset_scale + to[c] : rot;
+        }
+    }
+    memcpy(m, out, sizeof(out));
+    if (kind == 1 || kind == 3 || kind == 5) rest_place(obj3d, m, kind);
+    if (kind == 4) tree_place(obj3d, m, kind);
+    return true;
+}
+// A tree in the hand (kind 4): its base (its origin, the root) out from the palm, toward the fingers and up by
+// its kind's place (the panel's "Held tree" lines); its turn as it is. False (m left) without the hand.
+bool tree_place(const void* obj3d, float* m, int kind) {
+    const hand::HeldPlace hp = hand::held_place(kind);
+    hand::NearHand nh;
+    if (!hp.on || !hand::near_hand(nh) || nh.blend < 0.5f) return false;
+    const vr::Vec3 ax[3] = {vr::normalize(nh.x), vr::normalize(nh.y), vr::normalize(nh.z)};
+    const float scale = hand::rig_scale();
+    const float kept_up = hand::grab_up_sign(obj3d);
+    const float up_sign = kept_up != 0 ? kept_up : ax[0].y >= 0 ? 1.0f : -1.0f;
+    const vr::Vec3 at = nh.palm + ax[1] * (hp.out_m * scale) + ax[2] * (hp.fwd * scale) + ax[0] * (up_sign * hp.up * scale);
+    m[9] = at.x, m[10] = at.y, m[11] = at.z;
+    return true;
+}
+// Where a person or animal (the hand's kind 1) or a rock or small thing (kind 3) sits in the hand: its middle
+// against the palm, out by a part of its half-thickness along the palm's normal (its box as turned in m),
+// then toward the fingers and up (hand::held_place), as the held thing's place does once the game holds it.
+// m's place is set; false (m left) where it isn't set against the palm (too big, or the setting off).
+bool rest_place(const void* obj3d, float* m, int kind) {
+    if ((kind != 1 && kind != 3 && kind != 5) || !obj3d || !g_set.miracle_grip || !g_hand) return false;
+    const hand::HeldPlace hp = hand::held_place(kind);
+    hand::NearHand nh;
+    if (!hp.on || !hand::near_hand(nh) || nh.blend < 0.5f) return false;
+    using InfoFn = const char*(__thiscall*)(const void*);
+    const auto info_fn = reinterpret_cast<InfoFn>((*reinterpret_cast<void* const* const*>(obj3d))[0xF8 / 4]);
+    const char* info = info_fn ? info_fn(obj3d) : nullptr;
+    if (!info || IsBadReadPtr(info + 0x18, 24)) return false;
+    float c[3];
+    memcpy(c, info + 0x18, sizeof(c));
+    const float* h = reinterpret_cast<const float*>(info + 0x24);
+    const vr::Vec3 ax[3] = {vr::normalize(nh.x), vr::normalize(nh.y), vr::normalize(nh.z)};
+    float thick = 0, most = 0;
+    for (int r = 0; r < 3; ++r) {
+        const vr::Vec3 row{m[r * 3], m[r * 3 + 1], m[r * 3 + 2]};
+        thick += std::fabs(vr::dot(ax[1], row)) * h[r];
+        most = std::max(most, vr::length(row) * h[r]);
+    }
+    if (most > (kind == 3 || kind == 5 ? 2.0f : 0.25f) * hand::rig_scale()) return false;  // (too big: where the game holds it)
+    const float scale = hand::rig_scale();
+    const float kept_up = hand::grab_up_sign(obj3d);
+    const float up_sign = kept_up != 0 ? kept_up : ax[0].y >= 0 ? 1.0f : -1.0f;
+    const vr::Vec3 want = nh.palm + ax[1] * (thick * hp.out + hp.out_m * scale) + ax[2] * (hp.fwd * scale) + ax[0] * (up_sign * hp.up * scale);
+    float off[3];
+    for (int k = 0; k < 3; ++k) off[k] = c[0] * m[k] + c[1] * m[3 + k] + c[2] * m[6 + k];
+    m[9] = want.x - off[0], m[10] = want.y - off[1], m[11] = want.z - off[2];
+    return true;
+}
 int drawn_recently(const void* obj3d) {
     if (g_drawn_last.empty()) return -1;
     return std::binary_search(g_drawn_last.begin(), g_drawn_last.end(), obj3d) ? 1 : 0;

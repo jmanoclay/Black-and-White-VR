@@ -29,6 +29,8 @@ add_library(bwvr_ddraw SHARED
     src/core/exe_check.cpp
     src/core/mod.cpp
     src/core/audio_balance.cpp
+    src/core/audio_ds_trace.cpp
+    src/core/audio_meter.cpp
     src/core/audio_stop.cpp
     src/core/load_trace.cpp
     src/control/input_inject.cpp
@@ -41,6 +43,7 @@ add_library(bwvr_ddraw SHARED
     src/render/mipmaps.cpp
     src/render/stereo.cpp
     src/ui/debug_menu.cpp
+    src/ui/menu_input.cpp
     src/ui/save_name.cpp
     src/render/video_screen.cpp
     src/ui/ui.cpp

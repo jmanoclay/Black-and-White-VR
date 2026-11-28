@@ -67,5 +67,11 @@ void debug_menu_tick();
 bool debug_menu_escape();  // Esc with the VR options page up: closes the menu (false: not up)
 bool debug_menu_command(const std::string& what, std::istringstream& in);
 bool save_name_command(const std::string& what, std::istringstream& in);
+// What the game makes of each click on its menus (menu_input.cpp): logged.
+bool menu_input_install();
+bool menu_input_command(const std::string& what, std::istringstream& in);
+unsigned click_noises();  // the menus' tick (RussClickNoise) so far: one for each click the game takes
+bool menu_open();             // one of the game's menus (SetupBox) is open
+unsigned menu_frames_drawn();  // frames in which the open menu took its mouse input (SetupBox::DrawAll), so far
 
 }  // namespace bw::ui

@@ -28,7 +28,8 @@
 #include <memory>
 #include "vr/openvr_backend.h"
 
-namespace bw::stereo { void watch_writes(uintptr_t addr); void request_recenter(); void request_autosave(); int drawn_recently(const void* obj3d); bool disciple_icon(const void*& obj3d, int& type); }
+namespace bw::stereo { void watch_writes(uintptr_t addr); void request_recenter(); void request_autosave(); int drawn_recently(const void* obj3d); bool disciple_icon(const void*& obj3d, int& type); float drawn_hand_closure();
+bool rest_place(const void* obj3d, float* m, int kind); bool hold_place(const void* obj3d, float* m, int kind); }
 namespace bw::hand {
 bool g_watch_spell_start = false;  // debug: hands watch_spell 1: watch writes to a new spell's start (its height)
 bool fireball_launch(void* object, game::LHPoint& v);  // (below, outside the unnamed namespace)
@@ -77,6 +78,7 @@ struct Settings {
     // also gives it). Off: the hand switches by its height above the ground (near_in / near_out).
     bool always_hand = true;
     bool grip_never_directs = true;  // [hands] grip_never_directs: with the leash on, the hand's grip is never a click (that directs)
+    bool menu_grip_off = true;  // [hands] menu_grip_off: on one of the game's menus the grip isn't the game's right button
     bool fist_on_grip = true;  // [hands] fist_on_grip: each drawn hand's fingers follow its own grip (fist / open)
     bool pop_with_trigger = true;  // [hands] pop_with_trigger: the trigger pops a miracle's bubble, and casts the charged miracle
     bool leash_land_tap = true;  // [hands] leash_land_tap: with the leash on, a quick trigger tap on the land sends the creature there
@@ -220,6 +222,44 @@ struct Settings {
     float plant_max_m = 12.0f;
     float wrist_back_m = 0.08f;  // the wrist sits this far behind the controller along the fingers
     float blend_time = 0.25f;
+    // The grab's feel (playtests 2026-11-13 to 11-27, four times: a pick-up "a moment late", a rock
+    // "teleporting" into the hand, sweeping past it most of all). Each its own switch, to compare in the
+    // headset (the Developer tab's "Grab:" lines); measured in the harness at 120 Hz (grab_sweep.py,
+    // 2026-11-27): in 0.4.0 a rock gripped as the palm swept past lay on the ground about 0.25 s, then
+    // floated up into the hand, and 2 grips in 10 came to nothing.
+    // [hands] grab_grace_ms: a grip just after the palm has passed something still takes it, up to this long
+    // after (the palm still near it); 100: as 0.4.0 (its touch counted 0.1 s).
+    float grab_grace_s = 0.2f;
+    // [hands] grab_at_grip: what the grip closes on is drawn at the palm from the grip itself (0: from the
+    // game's taking it, 3-4 frames later at 120 Hz, as 0.4.0).
+    bool grab_at_grip = true;
+    // [hands] grab_ease_ms: it comes from where it lay into the hand over this long, easing in (fast
+    // first), and eases afresh over any later jump in where it is drawn (0: at once, and the jumps as
+    // they come, as 0.4.0).
+    float grab_ease_s = 0.1f;
+    // [hands] grab_fingers: with something in the hand from the grip, the drawn fingers close round it at
+    // once (0: the game's own hand, which stayed open through its pick-up, about 0.15 s, as 0.4.0).
+    bool grab_fingers = true;
+    // [hands] grab_offer_latched: what the grip latched (touched, or passed a moment before) is offered
+    // to the game each frame until it takes it (0: only while the game's cursor ray still meets it, as
+    // 0.4.0: a grip as the palm swept past came to nothing once the ray had left it).
+    bool grab_offer_latched = true;
+    // [hands] grab_keep_turn: a rock keeps the turn it had as it came into the hand, turning with the hand,
+    // before the game has it and after (0: the game's turn: a rock rolling down a hill rolled on over itself in
+    // the hand until the game had it, and turned to the game's hold then, as 0.4.0; playtest 2026-11-28).
+    // Rocks only: "you can pick them up from any angle, and they just naturally sit in your hand" (playtest
+    // 2026-11-28c); people, animals, poo and trees go into their own hold (grab_rest_place).
+    bool grab_keep_turn = true;
+    // [hands] grab_sound_at_grip: the pick-up's swoosh as the thing comes into the hand (0: when the game's
+    // hand takes it, 0.15 s after the grip or later, as 0.4.0: "a couple moments after you actually go to
+    // pick it up", playtest 2026-11-28).
+    bool grab_sound_at_grip = true;
+    // [hands] grab_rest_place: what comes into the hand is drawn in its own hold from the grip: a rock where it
+    // will sit, against the palm; anything else as the hand will hold it once the game has it (a person or
+    // animal, poo, against the palm in the game's turn; a tree by its base, where the game holds it), going
+    // into it as the game takes it (0: out from the palm by its size until the game names it, then moved into
+    // its hold, as 0.4.0: "a point below my palm, kind of floating", playtest 2026-11-28).
+    bool grab_rest_place = true;
 };
 Settings g_set;
 
@@ -522,7 +562,29 @@ struct PreHold {
     // goes straight to holding (no state 3), and stayed on the ground till then (player, 2026-11-13).
     bool unnamed = false;
     int draws = 0;  // (its draws put at the palm: logged at the end)
+    bool at_grip = false;  // (begun at the grip, before the game's hand took it: grab_at_grip)
+    // Its turn kept as it came into the hand (grab_keep_turn): its rows (unit) in the hand's axes, and its
+    // middle in its own axes, so it is drawn with its middle at the palm whatever its turn.
+    bool turn_locked = false;
+    float turn_hand[9] = {};
+    float off_local[3] = {};
+    Vec3 draw_mid;
+    bool rock = false;  // (its turn kept, grab_keep_turn)
+    // The hand's kind for it (3: a rock or a small thing, 1: a person or animal, 0: else): those two drawn
+    // where they will sit in the hand once the game holds them (stereo::rest_place), and their turn kept then.
+    int kind = 0;
 };
+// The turn a rock (or a small thing) came into the hand with, kept while the game holds it (grab_keep_turn).
+struct KeptTurn {
+    const char* obj3d = nullptr;
+    float turn_hand[9] = {};
+};
+KeptTurn g_kept_turn;
+struct GrabUp {
+    const char* obj3d = nullptr;
+    float sign = 0;
+};
+GrabUp g_grab_up;  // (the side of the hand that was up as the thing came into it)
 PreHold g_prehold;
 bool g_prehold_on = true;  // (hands prehold 0: as the game does it)
 // (hands prehold 1 1 0: the thing's matrix written as well, as before 2026-11-26: the game moved a rock on its
@@ -1125,6 +1187,7 @@ struct PalmBest {
 };
 PalmBest g_palm_best;
 bool g_offer_preparing = false;
+bool grip_down();  // (the grip held: g_rmb)
 void offer_by_palm(void* iface) {
     if (g_offer_log > 0) --g_offer_log, BWLOG("hands: offer: picks %d, offered %d, armed %d, the pick %p", g_hand_picks, g_living_offered, g_touch_armed,
                                          iface ? *reinterpret_cast<void* const*>(static_cast<char*>(iface) + 0x400) : nullptr);
@@ -1136,6 +1199,18 @@ void offer_by_palm(void* iface) {
         return;
     }
     if (!g_hand_picks || !iface) return;
+    // What the grip latched (touched, or passed a moment before), while the game's hand is still free:
+    // offered ahead of everything and made the game's object (grab_offer_latched). The game offers only
+    // what its cursor ray from the eye meets, and with the palm sweeping on the ray had left it by the
+    // time the game looked: the grip came to nothing (touched 17-78 ms before the grip, the palm
+    // 0.2-0.35 m past it; harness 2026-11-27).
+    if (g_set.grab_offer_latched && g_latch.object && grip_down() && game_hand_state() <= 1 && !IsBadReadPtr(g_latch.object, 0x44) &&
+        !scoopable(g_latch.object) && !is_store(g_latch.object) && liftable(g_latch.object)) {
+        if (void* o3 = *reinterpret_cast<void**>(static_cast<char*>(g_latch.object) + 0x40)) o_collide(iface, g_latch.object, -2.0e6f, o3);
+        if (char* gi = static_cast<char*>(iface); !IsBadWritePtr(gi + 0x400, 4)) *reinterpret_cast<void**>(gi + 0x400) = g_latch.object;
+        g_picked_now = g_latch.object, g_picked_now_creature = false;
+        return;
+    }
     if (!g_living_offered && g_touch_armed && g_set.living_reach_m > 0) {
         g_living_offered = true;
         const float range = std::max(g_set.touch_min_m, g_set.living_reach_m) * g_rig_scale;
@@ -1455,6 +1530,7 @@ uint32_t game_hand_state() {
     return g_game_hand ? *reinterpret_cast<const uint32_t*>(static_cast<const char*>(g_game_hand) + 0x4878) : 0;
 }
 bool g_lmb = false, g_rmb = false;
+bool grip_down() { return g_rmb; }
 bool g_cursor_on = false;
 unsigned g_updates = 0, g_land_hits = 0, g_clicks = 0;
 
@@ -1506,9 +1582,29 @@ bool project(const EyeView& e, Vec3 p, float& sx, float& sy, float& Z) {
     return true;
 }
 
+// A press or release on one of the game's menus is taken where the game's mouse is two frames later: the menu
+// reads the buttons at a frame's start (MouseCaptured), the window's messages come after that, and the cursor is
+// pushed every frame (see ui/menu_input.cpp). With the laser moving on, the release landed on the next button and
+// wasn't a click (harness, 2026-11-27: 8 of 10 at 9 frames a second, the game busy; at 120, a flick within 17 ms).
+// So the game's mouse is held where the laser was at the press or release until the open menu has seen it (3 of
+// its frames, at most 0.5 s). (Not on the cinema screen: the temple and the scenes aren't the game's menus.)
+struct MenuLatch {
+    bool on = false;
+    long x = 0, y = 0;
+    unsigned drawn = 0;
+    double t = 0;
+} g_menu_latch;
+bool g_menu_latch_on = true;  // (hands menu_latch 0: off)
+bool g_menu_hand_at_once = true;  // (debug: hands menu_hand_at_once 0, eased after a menu as before)
+int g_menu_close_log = 3;  // (the next N times the hand comes back at once after a menu, logged: hands menu_close_log N)
+void latch_menu_cursor() {
+    if (g_menu_latch_on && g_ui_pointing && !g_cinema && ui::menu_open()) g_menu_latch = {true, g_ui_x, g_ui_y, ui::menu_frames_drawn(), now_s()};
+}
+
 void set_lmb(bool down) {
     if (down == g_lmb) return;
     g_lmb = down;
+    latch_menu_cursor();
     input::vr_button(false, down);
     if (down) ++g_clicks;
 }
@@ -1939,6 +2035,7 @@ void run_drop_click() {
 void set_rmb(bool down) {
     if (down == g_rmb) return;
     g_rmb = down;
+    latch_menu_cursor();
     input::vr_button(true, down);
     if (down) ++g_clicks;
 }
@@ -2016,12 +2113,38 @@ struct Tunable {
     void (*action)() = nullptr;             // (an action line: a click does it; nothing saved)
 };
 void autosave_action() { stereo::request_autosave(); }
+// The wrist panel's fingertip dot (wrist_tip, draw_wrist): where it sits from the palm (along the fingers, to the
+// thumb's side, toward the finger's pad: minus is toward the nail, in cm), how big (mm across) and how bright
+// (100%: the gold of 2026-11-26; less fades it, more whitens it and fills its soft edge). Tuned on the panel
+// (player, 2026-11-28: "tune the positioning of the dot ... the size of the dot, maybe the brightness").
+// hands wrist_tip <cm> <cm> <cm>.
+// (The player's own, tuned in the headset 2026-11-28: 19, 5.5, 2.5 cm, 12 mm, 160%. Before: 17, 1.5, 0 cm, 7 mm, 100%;
+// and 16.5, 2.5, -1.5 sat "a little bit over" the finger, 11-27.)
+float g_wrist_tip_cm[3] = {19.0f, 5.5f, 2.5f};
+float g_wrist_dot_mm = 12.0f;
+float g_wrist_dot_bright = 1.6f;
 const std::vector<Tunable>& tunables() {
     static const std::vector<Tunable> list = {
         {L"Autosave now (2 s after the menu closes)", nullptr, nullptr, nullptr, 1, 0, 1,
          L"autosave_now", 1, L"", 1, L"off", L"on", nullptr, &autosave_action},
         // (Water: see-through for players always (player, 2026-11-03); solid only as a debug setting.)
         {L"Water", nullptr, &trace::sea_solid(), nullptr, 1, 0, 1, L"sea_solid", 1, L"", 1, L"see-through", L"solid"},
+        {L"Wrist dot: along the finger", &g_wrist_tip_cm[0], nullptr, nullptr, 0.5f, 5.0f, 30.0f, L"wrist_dot_along_mm", 10, L"%.1f cm"},
+        {L"Wrist dot: to the thumb's side", &g_wrist_tip_cm[1], nullptr, nullptr, 0.5f, -6.0f, 6.0f, L"wrist_dot_side_mm", 10, L"%.1f cm"},
+        {L"Wrist dot: toward the finger's pad (minus: the nail)", &g_wrist_tip_cm[2], nullptr, nullptr, 0.5f, -6.0f, 6.0f, L"wrist_dot_pad_mm", 10,
+         L"%.1f cm"},
+        {L"Wrist dot: size across", &g_wrist_dot_mm, nullptr, nullptr, 1.0f, 2.0f, 25.0f, L"wrist_dot_size_mm", 1, L"%.0f mm"},
+        {L"Wrist dot: brightness", &g_wrist_dot_bright, nullptr, nullptr, 0.1f, 0.2f, 3.0f, L"wrist_dot_bright_percent", 100, L"%.0f%%", 100},
+        {L"Grab: just after the palm passed it, up to", &g_set.grab_grace_s, nullptr, nullptr, 0.05f, 0.1f, 0.5f, L"grab_grace_ms", 1000, L"%.0f ms", 1000},
+        {L"Grab: in the hand from the grip itself", nullptr, &g_set.grab_at_grip, nullptr, 1, 0, 1, L"grab_at_grip", 1, L"", 1, L"off (as 0.4.0)", L"on"},
+        {L"Grab: eases into the hand over", &g_set.grab_ease_s, nullptr, nullptr, 0.02f, 0.0f, 0.3f, L"grab_ease_ms", 1000, L"%.0f ms", 1000},
+        {L"Grab: the fingers close round it at once", nullptr, &g_set.grab_fingers, nullptr, 1, 0, 1, L"grab_fingers", 1, L"", 1, L"off (as 0.4.0)", L"on"},
+        {L"Grab: what the grip caught, offered till the game takes it", nullptr, &g_set.grab_offer_latched, nullptr, 1, 0, 1, L"grab_offer_latched", 1, L"", 1,
+         L"off (as 0.4.0)", L"on"},
+        {L"Grab: a rock keeps its turn in the hand (no rolling on)", nullptr, &g_set.grab_keep_turn, nullptr, 1, 0, 1, L"grab_keep_turn", 1, L"", 1, L"off (as 0.4.0)",
+         L"on"},
+        {L"Grab: the pick-up sound at the grip", nullptr, &g_set.grab_sound_at_grip, nullptr, 1, 0, 1, L"grab_sound_at_grip", 1, L"", 1, L"off (as 0.4.0)", L"on"},
+        {L"Grab: straight to its place in the hand", nullptr, &g_set.grab_rest_place, nullptr, 1, 0, 1, L"grab_rest_place", 1, L"", 1, L"off (as 0.4.0)", L"on"},
         {L"Teleport reach (plus twice the height)", &g_set.teleport_reach_m, nullptr, nullptr, 5.0f, 10.0f, 200.0f, L"teleport_reach_m", 1, L"%.0f m"},
         {L"Gravity gloves: reach", &g_set.gravity_range_m, nullptr, nullptr, 5.0f, 5.0f, 150.0f, L"gravity_reach_m", 1, L"%.0f m"},
         {L"Gravity gloves: aim cone", &g_set.gravity_cone_deg, nullptr, nullptr, 1.0f, 2.0f, 30.0f, L"gravity_cone_deg", 1, L"%.0f degrees"},
@@ -2259,6 +2382,11 @@ void configure() {
     g_set.follow_ground = paths::ini_int(L"hands", L"follow_ground", 1) != 0;
     extern bool g_wrist_on;
     g_wrist_on = paths::ini_int(L"hands", L"wrist_menu", 1) != 0;
+    g_wrist_tip_cm[0] = float(paths::ini_int(L"hands", L"wrist_dot_along_mm", 190)) / 10.0f;
+    g_wrist_tip_cm[1] = float(paths::ini_int(L"hands", L"wrist_dot_side_mm", 55)) / 10.0f;
+    g_wrist_tip_cm[2] = float(paths::ini_int(L"hands", L"wrist_dot_pad_mm", 25)) / 10.0f;
+    g_wrist_dot_mm = std::clamp(float(paths::ini_int(L"hands", L"wrist_dot_size_mm", 12)), 2.0f, 25.0f);
+    g_wrist_dot_bright = std::clamp(float(paths::ini_int(L"hands", L"wrist_dot_bright_percent", 160)) / 100.0f, 0.2f, 3.0f);
     g_set.glow_models = paths::ini_int(L"hands", L"glow_models", 1) != 0;
     g_set.teleport_to_creature = paths::ini_int(L"hands", L"teleport_to_creature", 1) != 0;
     g_set.teleport_creature_front = paths::ini_int(L"hands", L"teleport_creature_front", 1) != 0;
@@ -2276,6 +2404,7 @@ void configure() {
     g_set.join_over_m = float(paths::ini_int(L"hands", L"join_over_cm", 100)) / 100.0f;
     g_set.leash_land_tap = paths::ini_int(L"hands", L"leash_land_tap", 1) != 0;
     g_set.grip_never_directs = paths::ini_int(L"hands", L"grip_never_directs", 1) != 0;
+    g_set.menu_grip_off = paths::ini_int(L"hands", L"menu_grip_off", 1) != 0;
     g_set.fist_on_grip = paths::ini_int(L"hands", L"fist_on_grip", 1) != 0;
     g_set.throw_min_speed_m_s = float(paths::ini_int(L"hands", L"throw_min_speed_cm_s", 100)) / 100.0f;
     g_set.shake_reversals = paths::ini_int(L"hands", L"shake_reversals", 4);
@@ -2293,6 +2422,8 @@ void configure() {
         else if (t.count) *t.count = std::clamp(paths::ini_int(L"hands", t.key, *t.count), int(t.lo), int(t.hi));
     for (const Tunable& t : tunables())  // (the tuning panel's values, saved by it)
         if (t.value) *t.value = float(paths::ini_int(L"hands", t.key, int(std::lround(*t.value * t.ini_scale)))) / t.ini_scale;
+        else if (t.flag) *t.flag = paths::ini_int(L"hands", t.key, int(*t.flag)) != 0;
+        else if (t.count) *t.count = std::clamp(paths::ini_int(L"hands", t.key, *t.count), int(t.lo), int(t.hi));
 }
 
 float g_mock_sweep[2] = {0, 0};  // deg/s of yaw added to a mock controller's aim (smooth-motion tests)
@@ -4279,6 +4410,85 @@ void steer_totem() {
     level = std::clamp(level0 + g_totem_sign * g_totem.rise_m / g_set.totem_range_m, 0.0f, 1.0f);
 }
 
+// The game's sound effects (GAudio::PlaySoundEffect in its forms), logged through a grip's trace and for
+// "hands sfx_log N" calls: which is the pick-up's, and when.
+int g_sfx_log = 0;
+double grip_trace_ms();  // (since the grip being traced; < 0: none)
+void sfx_note(const char* form, void* ret, unsigned a, unsigned b, unsigned c) {
+    const double ms = grip_trace_ms();
+    if (g_sfx_log <= 0 && ms < 0) return;
+    if (g_sfx_log > 0) --g_sfx_log;
+    BWLOG("hands: sound effect (%s) %u %u %u from %p, %.0f ms after the grip, the game's hand %u", form, a, b, c, ret, ms, game_hand_state());
+}
+using SfxFn7 = void(__fastcall*)(void*, void*, void*, unsigned, unsigned, unsigned, int, int, uintptr_t);
+using SfxFn8 = void(__fastcall*)(void*, void*, void*, const void*, unsigned, unsigned, unsigned, int, int, uintptr_t);
+using SfxFn10 = void(__fastcall*)(void*, void*, void*, const void*, const void*, unsigned, unsigned, unsigned, unsigned, int, int, uintptr_t);
+using SfxFn1 = void(__fastcall*)(void*, void*, void*);
+SfxFn7 o_sfx_bank = nullptr, o_sfx_bankp = nullptr;
+SfxFn8 o_sfx_at_bank = nullptr, o_sfx_at_bankp = nullptr;
+SfxFn10 o_sfx_from = nullptr;
+SfxFn1 o_sfx_opts = nullptr;
+void __fastcall sfx_bank_detour(void* a, void* d, void* base, unsigned s1, unsigned s2, unsigned s3, int i1, int i2, uintptr_t bank) {
+    sfx_note("bank", _ReturnAddress(), s1, s2, s3);
+    o_sfx_bank(a, d, base, s1, s2, s3, i1, i2, bank);
+}
+void __fastcall sfx_bankp_detour(void* a, void* d, void* base, unsigned s1, unsigned s2, unsigned s3, int i1, int i2, uintptr_t bank) {
+    sfx_note("bank*", _ReturnAddress(), s1, s2, s3);
+    o_sfx_bankp(a, d, base, s1, s2, s3, i1, i2, bank);
+}
+void __fastcall sfx_at_bank_detour(void* a, void* d, void* base, const void* at, unsigned s1, unsigned s2, unsigned s3, int i1, int i2, uintptr_t bank) {
+    sfx_note("at, bank", _ReturnAddress(), s1, s2, s3);
+    o_sfx_at_bank(a, d, base, at, s1, s2, s3, i1, i2, bank);
+}
+void __fastcall sfx_at_bankp_detour(void* a, void* d, void* base, const void* at, unsigned s1, unsigned s2, unsigned s3, int i1, int i2, uintptr_t bank) {
+    sfx_note("at, bank*", _ReturnAddress(), s1, s2, s3);
+    o_sfx_at_bankp(a, d, base, at, s1, s2, s3, i1, i2, bank);
+}
+void __fastcall sfx_from_detour(void* a, void* d, void* base, const void* at, const void* at2, unsigned s1, unsigned b1, unsigned s2, unsigned s3, int i1, int i2,
+                                uintptr_t bank) {
+    sfx_note("from, to", _ReturnAddress(), s1, s2, s3);
+    o_sfx_from(a, d, base, at, at2, s1, b1, s2, s3, i1, i2, bank);
+}
+// SoundTag::Create(MapCoords const&, uint sample, bool, uint, uint, int, int, AUDIO_SFX_BANK_TYPE, int): a sound
+// at a place on the land (the pick-up's swoosh among them). Static, the caller clearing the stack (its
+// symbol says a member, but it returns with a plain ret and never uses ecx).
+using SoundTagFn = void(__cdecl*)(const void*, unsigned, unsigned, unsigned, unsigned, int, int, unsigned, int);
+SoundTagFn o_sound_tag = nullptr;
+// The pick-up's swoosh (grab_sound_at_grip): the game's pick-up plays it (sample 10 of bank 1, at the thing's
+// place: SoundTag::Create from 0x5D28BC) as its hand takes the thing, 0.15 s after the grip at 120 Hz and later
+// in play. Played as the thing comes into the hand instead, and the game's own for it skipped.
+struct GrabSound {
+    const void* object = nullptr;
+    double t = -10;
+};
+GrabSound g_grab_sound;
+constexpr uintptr_t kPickUpSoundReturn = 0x5D28BC;
+void grab_sound_now(void* object) {
+    if (!g_set.grab_sound_at_grip || !o_sound_tag || !object || IsBadReadPtr(object, 0x20)) return;
+    if (g_grab_sound.object == object && now_s() - g_grab_sound.t < 1.0) return;
+    g_grab_sound = {object, now_s()};
+    o_sound_tag(static_cast<const char*>(object) + 0x14, 10, 0, 3, 0, 0, 1, 1, 0);
+    BWLOG("hands: the pick-up's sound played for %s, %.0f ms after the grip", class_name(object), grip_trace_ms());
+}
+void __cdecl sound_tag_detour(const void* at, unsigned sample, unsigned flag, unsigned u1, unsigned u2, int i1, int i2, unsigned bank, int i3) {
+    if (_ReturnAddress() == reinterpret_cast<void*>(kPickUpSoundReturn) && g_grab_sound.object &&
+        at == static_cast<const char*>(g_grab_sound.object) + 0x14 && now_s() - g_grab_sound.t < 2.0) {
+        BWLOG("hands: the game's pick-up sound skipped (played %.0f ms before, at the grip)", (now_s() - g_grab_sound.t) * 1000.0);
+        g_grab_sound = {};
+        return;
+    }
+    const double ms = grip_trace_ms();
+    if (g_sfx_log > 0 || ms >= 0)
+        BWLOG("hands: sound tag: sample %u (%u, %u, %u, %d, %d), bank %u, %d, from %p, %.0f ms after the grip, the game's hand %u", sample, flag, u1, u2, i1, i2,
+              bank, i3, _ReturnAddress(), ms, game_hand_state());
+    o_sound_tag(at, sample, flag, u1, u2, i1, i2, bank, i3);
+}
+void __fastcall sfx_opts_detour(void* a, void* d, void* opts) {
+    const unsigned* o = opts && !IsBadReadPtr(opts, 16) ? static_cast<const unsigned*>(opts) : nullptr;
+    sfx_note("options", _ReturnAddress(), o ? o[0] : 0, o ? o[1] : 0, o ? o[2] : 0);
+    o_sfx_opts(a, d, opts);
+}
+
 bool install_hooks() {
     if (MH_CreateHook(reinterpret_cast<void*>(0x7386A0), reinterpret_cast<void*>(&totem_select_detour), reinterpret_cast<void**>(&o_totem_select)) != MH_OK)
         BWLOG("hands: could not hook TotemStatue's locked select (the totem follows the cursor)");
@@ -4383,6 +4593,16 @@ bool install_hooks() {
     if (MH_CreateHook(reinterpret_cast<void*>(0x69AC10), reinterpret_cast<void*>(&spell_point_inf_detour),
                       reinterpret_cast<void**>(&o_spell_point_inf)) != MH_OK)
         BWLOG("hands: could not hook SpellPointInf (the influence warning's path ends on the land)");
+    // (GAudio::PlaySoundEffect: by a bank type, by a bank, at a point by each, from a point to another,
+    // by its options.)
+    if (MH_CreateHook(reinterpret_cast<void*>(0x429D60), reinterpret_cast<void*>(&sfx_bank_detour), reinterpret_cast<void**>(&o_sfx_bank)) != MH_OK ||
+        MH_CreateHook(reinterpret_cast<void*>(0x429DA0), reinterpret_cast<void*>(&sfx_bankp_detour), reinterpret_cast<void**>(&o_sfx_bankp)) != MH_OK ||
+        MH_CreateHook(reinterpret_cast<void*>(0x429E30), reinterpret_cast<void*>(&sfx_opts_detour), reinterpret_cast<void**>(&o_sfx_opts)) != MH_OK ||
+        MH_CreateHook(reinterpret_cast<void*>(0x42A000), reinterpret_cast<void*>(&sfx_at_bank_detour), reinterpret_cast<void**>(&o_sfx_at_bank)) != MH_OK ||
+        MH_CreateHook(reinterpret_cast<void*>(0x42A040), reinterpret_cast<void*>(&sfx_at_bankp_detour), reinterpret_cast<void**>(&o_sfx_at_bankp)) != MH_OK ||
+        MH_CreateHook(reinterpret_cast<void*>(0x42A100), reinterpret_cast<void*>(&sfx_from_detour), reinterpret_cast<void**>(&o_sfx_from)) != MH_OK ||
+        MH_CreateHook(reinterpret_cast<void*>(0x71EB60), reinterpret_cast<void*>(&sound_tag_detour), reinterpret_cast<void**>(&o_sound_tag)) != MH_OK)
+        BWLOG("hands: could not hook the game's sound effects (log only)");
     return true;
 }
 
@@ -4536,6 +4756,10 @@ void choose_hand(const Controller ctl[2], const WorldFrame& wf) {
         idle_since = -1;
     }
 }
+uint32_t game_flags();  // (below: 4, the game paused)
+bool at_grip_ok(void* o);  // (below)
+void sync_held_kind(const void* held);  // (below)
+void grab_ease_start(void* o);  // (below)
 void prehold_end(const char* why) {
     PreHold& h = g_prehold;
     if (!h.object) return;
@@ -4545,6 +4769,10 @@ void prehold_end(const char* why) {
     const bool restore = m && h.wrote && game_hand_state() != kHandStateHolding && memcmp(m, h.last, sizeof(h.last)) == 0;
     if (restore) memcpy(m, h.saved, sizeof(h.saved));
     BWLOG("hands: pick-up drawn at the palm for %.2f s (%d draws there): %s%s", now_s() - h.t0, h.draws, why, restore ? " (put back where it was)" : "");
+    if (h.turn_locked && h.rock && strcmp(why, "the game has it") == 0) {
+        g_kept_turn.obj3d = h.obj3d;
+        memcpy(g_kept_turn.turn_hand, h.turn_hand, sizeof(g_kept_turn.turn_hand));
+    }
     h = {};
 }
 void prehold_update() {
@@ -4558,18 +4786,56 @@ void prehold_update() {
         if (!o) o = g_latch.object ? g_latch.object : (now_s() - g_touch.t < 0.3 ? g_touch.object : nullptr);
         // (Taking it, or just holding it, the game not yet naming it.)
         const bool just_held = st == kHandStateHolding && g_holding_since > 0 && now_s() - g_holding_since < 0.3 && !object_in_hand();
-        if (!g_prehold_on || !(st == 3 || just_held) || !g_rmb || !g_near.on || g_near.blend < 1.0f || !o || IsBadReadPtr(o, 0x44)) return;
+        // (Or from the grip itself, the game's hand still free: it takes it 25 ms on, 2-3 frames; grab_at_grip.)
+        const bool at_grip = g_set.grab_at_grip && hand_free(st) && g_latch.object && now_s() - g_latch.t < 0.1 && at_grip_ok(g_latch.object);
+        if (at_grip) o = g_latch.object;
+        if (!g_prehold_on || !(st == 3 || just_held || at_grip) || !g_rmb || !g_near.on || g_near.blend < 1.0f || !o || IsBadReadPtr(o, 0x44)) return;
         // (Not a gravity-gloves pull: it flies to the hand in its own arc.)
         if (g_gg.st == GravityGlove::kPulling || g_gg.st == GravityGlove::kFlying) return;
         if (o == own_creature() || scoopable(o) || is_store(o)) return;
+        // (Nor anything the game won't lift as it is, a building, a field, a heavy rock: the game's hand
+        // "takes" some to act on them; drawn at the palm, a building went about with the hand; 2026-11-28d.)
+        if (!at_grip_ok(o)) return;
         char* o3 = *reinterpret_cast<char**>(static_cast<char*>(o) + 0x40);
         Vec3 c;
         float r = 0;
         if (!o3 || IsBadWritePtr(o3 + 0x14, 48) || !bounding_sphere(o, nullptr, c, r)) return;
         const float* m = reinterpret_cast<const float*>(o3 + 0x14);
         h.object = o, h.obj3d = o3, h.t0 = now_s(), h.r = r, h.off = c - Vec3{m[9], m[10], m[11]};
+        {  // (its middle in its own axes; its turn in the hand's, kept: grab_keep_turn)
+            const Vec3 ax[3] = {vr::normalize(g_near.x), vr::normalize(g_near.y), vr::normalize(g_near.z)};
+            bool ok = true;
+            for (int k = 0; k < 3; ++k) {
+                const Vec3 row{m[k * 3], m[k * 3 + 1], m[k * 3 + 2]};
+                const float l2 = vr::dot(row, row);
+                if (l2 < 1e-12f) {
+                    ok = false;
+                    break;
+                }
+                h.off_local[k] = vr::dot(h.off, row) / l2;
+                const Vec3 u = row * (1.0f / std::sqrt(l2));
+                for (int j = 0; j < 3; ++j) h.turn_hand[k * 3 + j] = vr::dot(u, ax[j]);
+            }
+            const char* cn = class_name(o);
+            h.rock = strcmp(cn, ".?AVRock@@") == 0;
+            h.kind = h.rock || strcmp(cn, ".?AVPoo@@") == 0 || strcmp(cn, ".?AVMobileObject@@") == 0 ? 3
+                     : is_tree(o)                                                                 ? 4
+                     : is_a(o, ".?AVLiving@@")                                                    ? 1
+                                                                                                  : 0;
+            // (Its kind's own place in the hand from now: they were the last kind's until the game held it,
+            // after a restart the last saved, and it shifted into its own then; playtest 2026-11-28d.)
+            if (h.kind) sync_held_kind(o);
+            // (Its "up" in the hand: the side of the hand that was up as it was taken, kept for it; taken afresh
+            // each frame, with the hand's side level it flipped, and a sheep's 3 cm up jumped 6; 2026-11-28.)
+            g_grab_up = {o3, vr::normalize(g_near.x).y >= 0 ? 1.0f : -1.0f};
+            h.turn_locked = ok && g_set.grab_keep_turn && h.rock;
+            g_kept_turn = {};
+        }
+        grab_sound_now(o);
         h.draw_only = g_prehold_tree_draw_only;
+        h.at_grip = at_grip && st != 3 && !just_held;
         memcpy(h.saved, m, sizeof(h.saved));
+        grab_ease_start(o);
         if (st == kHandStateHolding) BWLOG("hands: %s held, the game not yet naming it: drawn at the palm meanwhile", class_name(o));
         return;
     }
@@ -4592,7 +4858,11 @@ void prehold_update() {
         }
     } else {
         h.unnamed = false;
-        if (st != 3 || !g_rmb) return prehold_end(st != 3 ? "the game stopped taking it" : "let go");
+        // (Drawn from the grip: the game's hand still free a moment, until it takes it; 0.35 s at most.)
+        const bool waiting = h.at_grip && hand_free(st) && g_rmb && now_s() - h.t0 < 0.35;
+        if (st == 3) h.at_grip = false;
+        if (!waiting && (st != 3 || !g_rmb))
+            return prehold_end(!g_rmb ? "let go" : h.at_grip ? "the game didn't take it" : "the game stopped taking it");
     }
     if (now_s() - h.t0 > 2.5) return prehold_end("timed out");
     float* m = IsBadWritePtr(h.obj3d + 0x14, 48) ? nullptr : reinterpret_cast<float*>(h.obj3d + 0x14);
@@ -4600,6 +4870,7 @@ void prehold_update() {
     // Its middle just out from the palm, as it will sit in the hand.
     const Vec3 n = vr::normalize(g_near.y);
     const Vec3 want = g_near.palm + n * std::min(h.r, 0.12f * g_rig_scale) - h.off;
+    h.draw_mid = want + h.off;
     if (h.draw_only) {
         h.draw_at = want, h.has_draw = true;
         return;
@@ -4607,6 +4878,376 @@ void prehold_update() {
     m[9] = want.x, m[10] = want.y, m[11] = want.z;
     memcpy(h.last, m, sizeof(h.last));
     h.wrote = true;
+}
+
+// Every grip with the hand at the controller, traced (hands grip_trace 0|1|2; on by default for the
+// playtests' logs). A pick-up felt "a moment late", a rock "teleported" into the hand, sweeping past
+// it most of all (playtests 2026-11-13, 11-26 twice, 11-27: "the exact same behavior" after each
+// fix): one line per grip says what the palm was on, how fast the hand went, how long since it
+// touched, how long the grip took to close, when the game took and held and named it, when it was
+// first drawn at the palm and from how far, every jump in its drawn place or turn, and how closed the
+// drawn fingers were. (2: every frame too.)
+int g_grip_trace = 1;
+struct GripTrace {
+    bool on = false;
+    double t0 = -10;
+    void* object = nullptr;  // what the grip is on (touched, or the game's, once it takes something)
+    const char* obj3d = nullptr;
+    float off_local[3] = {};  // its middle from its origin, in its own axes
+    bool touched = false;
+    double touch_age = -1;
+    float outside = 0, speed = 0;  // (metres: the palm outside its sphere; m/s)
+    double closing = -1;           // the grip from below 20% to closed (s)
+    char past[160] = {};           // what the palm passed lately, with nothing touched
+    float passed_ms = -1;          // ... taken by the grace window, passed this long before
+    double taking = -1, holding = -1, named = -1, at_palm = -1, first_drawn = -1, closed50 = -1, closed90 = -1, fist = -1;
+    float from_m = -1, close0 = -1;
+    bool have_last = false;
+    float last_dist = 0, last_rel[9] = {}, last_pos[3] = {};  // (last_pos: its middle from the palm, the hand's axes, metres)
+    std::string jumps, frames;
+    int njumps = 0;
+};
+GripTrace g_trace;
+double grip_trace_ms() { return g_trace.on ? (now_s() - g_trace.t0) * 1000.0 : -1.0; }
+struct TouchSeen {
+    double t;
+    void* object;
+    Vec3 c;
+    float r;
+};
+std::deque<TouchSeen> g_touch_seen;            // the things the palm touched, the last 0.5 s
+std::deque<std::pair<double, Vec3>> g_palm_seen;  // the palm, the last 0.5 s
+double g_squeeze_low_at = -10;                 // the god hand's grip last below 20%
+void trace_adopt(void* o) {
+    GripTrace& g = g_trace;
+    if (!o || IsBadReadPtr(o, 0x44) || o == g.object) return;
+    char* o3 = *reinterpret_cast<char**>(static_cast<char*>(o) + 0x40);
+    Vec3 c;
+    float r = 0;
+    if (!o3 || IsBadReadPtr(o3 + 0x14, 48) || !bounding_sphere(o, nullptr, c, r)) return;
+    g.object = o, g.obj3d = o3, g.have_last = false;
+    const float* m = reinterpret_cast<const float*>(o3 + 0x14);
+    const Vec3 d = c - Vec3{m[9], m[10], m[11]};
+    for (int k = 0; k < 3; ++k) {
+        const Vec3 row{m[k * 3], m[k * 3 + 1], m[k * 3 + 2]};
+        const float l2 = vr::dot(row, row);
+        g.off_local[k] = l2 > 1e-12f ? vr::dot(d, row) / l2 : 0.0f;
+    }
+}
+void grip_trace_start() {
+    if (!g_grip_trace) return;
+    GripTrace& g = g_trace;
+    g = {};
+    g.on = true, g.t0 = now_s();
+    g.close0 = stereo::drawn_hand_closure();
+    if (!g_ctl_vel.empty() && now_s() - g_ctl_vel.back().t < 0.1) g.speed = vr::length(g_ctl_vel.back().v) / g_rig_scale;
+    g.closing = g.t0 - g_squeeze_low_at < 1.0 ? g.t0 - g_squeeze_low_at : -1;
+    g.touch_age = now_s() - g_touch.t;
+    g.touched = g_touch.object && g.touch_age < 0.1;
+    if (g.touched) {
+        trace_adopt(g_touch.object);
+        Vec3 c;
+        float r = 0;
+        if (bounding_sphere(g_touch.object, nullptr, c, r)) g.outside = (vr::length(g_near.palm - c) - r) / g_rig_scale;
+    } else {
+        // (What the palm passed in the last 0.4 s, and how near it came: a grip just after the palm went by.)
+        for (auto it = g_touch_seen.rbegin(); it != g_touch_seen.rend(); ++it) {
+            if (g.t0 - it->t > 0.4 || IsBadReadPtr(it->object, 0x44)) continue;
+            Vec3 c;
+            float r = 0;
+            if (!bounding_sphere(it->object, nullptr, c, r)) continue;
+            float closest = 1e9f;
+            for (const auto& p : g_palm_seen) closest = std::min(closest, vr::length(p.second - c) - r);
+            snprintf(g.past, sizeof(g.past), "; the palm passed %s %.0f ms before (closest %.2f m outside it), now %.2f m outside", class_name(it->object),
+                     (g.t0 - it->t) * 1000.0, closest / g_rig_scale, (vr::length(g_near.palm - c) - r) / g_rig_scale);
+            break;
+        }
+    }
+}
+void grip_trace_end(const char* why) {
+    GripTrace& g = g_trace;
+    if (!g.on) return;
+    g.on = false;
+    const auto ms = [&](double t) { return t < 0 ? std::string("-") : std::to_string(int((t - g.t0) * 1000.0 + 0.5)); };
+    BWLOG("hands: grip trace: %s, touched %d (%.0f ms before), the palm %.2f m outside it, hand %.2f m/s, grip closing %s ms%s; game taking +%s ms, "
+          "holding +%s, naming it +%s; drawn first +%s ms, at the palm +%s (from %.2f m), %d jumps%s; fingers %.2f closed at the grip, half +%s ms, "
+          "90%% +%s (%s)%s",
+          g.object ? class_name(g.object) : "nothing", g.touched, g.touch_age * 1000.0, g.outside, g.speed,
+          g.closing < 0 ? "-" : std::to_string(int(g.closing * 1000.0)).c_str(), g.past, ms(g.taking).c_str(), ms(g.holding).c_str(),
+          ms(g.named).c_str(), ms(g.first_drawn).c_str(), ms(g.at_palm).c_str(), g.from_m, g.njumps, g.jumps.c_str(), g.close0, ms(g.closed50).c_str(),
+          ms(g.closed90).c_str(), why, g.passed_ms >= 0 ? "; taken by the grace window" : "");
+    if (g_grip_trace >= 2 && !g.frames.empty()) BWLOG("hands: grip trace frames (ms: state, drawn m from the palm / the game's, turn deg, fingers):%s", g.frames.c_str());
+}
+// A grip with nothing touched: the thing the palm last touched, if that was within grab_grace_ms (past the
+// touch's own 0.1 s) and the palm is still near it (within 45 cm of its sphere: a hand sweeping by at 2 m/s
+// is 40 cm on after 0.2 s). Not piles or fields (scooped by their own rules), the creature, a miracle.
+void* passed_within_grace() {
+    void* o = g_touch.object;
+    const double ago = now_s() - g_touch.t;
+    if (!o || ago < 0.1 || ago >= g_set.grab_grace_s || IsBadReadPtr(o, 0x44) || o == own_creature() || scoopable(o) || is_store(o)) return nullptr;
+    if (strstr(class_name(o), "SpellSeed") || !liftable(o)) return nullptr;
+    Vec3 c;
+    float r = 0;
+    if (!bounding_sphere(o, nullptr, c, r) || vr::length(g_near.palm - c) - r > 0.45f * g_rig_scale) return nullptr;
+    return o;
+}
+// Drawn at the palm from the grip, before the game's hand takes it (grab_at_grip): only what the game
+// will take (a rock light enough, a person, an animal, a tree), and not while the game is paused (it
+// takes nothing then: the thing would show in the hand and go back).
+bool at_grip_ok(void* o) {
+    if (!o || IsBadReadPtr(o, 0x44) || o == own_creature() || scoopable(o) || is_store(o) || (game_flags() & 4)) return false;
+    if (strstr(class_name(o), "SpellSeed") || is_scaffold(o)) return false;
+    return living_or_tree(o) ? liftable(o) : liftable(o, true);
+}
+// Easing into the hand (grab_ease_ms): from the grip, the thing goes with the hand at once, from where it
+// lay against it, and slides into where the pick-up draws it (the palm, then its place in the hand),
+// easing in (fast first), its turn too: all in the hand's own axes, so a hand sweeping on carries it
+// from the first frame. Applied as it is drawn, whatever draws it there (the pick-up at the palm, the
+// held thing's place), the same in both eyes (by the frame's time). (hands grab ... 1 as the 4th
+// number: eased from where it lay on the ground instead, the hand sweeping on ahead of it.)
+// And whenever where it is drawn jumps while it comes into the hand (more than 3 cm or 10 degrees in
+// the hand's axes from one frame to the next: the pick-up drawn at the palm at last, the game turning
+// it as it holds it, the game's naming it handing it to its place in the hand, 30 to 90 degrees each;
+// harness 2026-11-27), it eases afresh from where it was drawn, until a second and a half after the grip.
+struct GrabEase {
+    const char* obj3d = nullptr;
+    double t0 = -10;  // (the grip, or the last jump)
+    double grip_t = -10;
+    float from[12] = {};  // (in the hand's axes from the palm; or the world's, from_ground)
+    bool from_ground = false;
+    double frame_t = -1;  // (the frame last eased: every draw in a frame, both eyes, eases alike)
+    bool have_last = false;
+    float last_to[12] = {}, last_out[12] = {};  // (last frame's target and drawn place, the hand's axes)
+    int restarts = 0;
+};
+GrabEase g_ease;
+bool g_ease_from_ground = false;
+double g_frame_t = 0;  // (this frame's time: the eyes' draws ease by it)
+// A matrix (rows, then the origin) into the hand's axes from the palm, and back.
+void to_hand_axes(const float* m, float* out) {
+    const Vec3 ax[3] = {vr::normalize(g_near.x), vr::normalize(g_near.y), vr::normalize(g_near.z)};
+    for (int r = 0; r < 3; ++r)
+        for (int k = 0; k < 3; ++k) out[r * 3 + k] = vr::dot(Vec3{m[r * 3], m[r * 3 + 1], m[r * 3 + 2]}, ax[k]);
+    for (int k = 0; k < 3; ++k) out[9 + k] = vr::dot(Vec3{m[9], m[10], m[11]} - g_near.palm, ax[k]);
+}
+void from_hand_axes(const float* in, float* m) {
+    const Vec3 ax[3] = {vr::normalize(g_near.x), vr::normalize(g_near.y), vr::normalize(g_near.z)};
+    for (int r = 0; r < 4; ++r) {
+        Vec3 v = ax[0] * in[r * 3] + ax[1] * in[r * 3 + 1] + ax[2] * in[r * 3 + 2];
+        if (r == 3) v = v + g_near.palm;
+        m[r * 3] = v.x, m[r * 3 + 1] = v.y, m[r * 3 + 2] = v.z;
+    }
+}
+void grab_ease_start(void* o) {
+    if (g_set.grab_ease_s <= 0 || !o || IsBadReadPtr(o, 0x44) || !g_near.on) return;
+    // (Only what the game will lift: eased from a building, a field or a big pile the grip was on, it was
+    // drawn going with the hand, as if picked up, for as long as the hand moved; playtest 2026-11-28d.)
+    if (!at_grip_ok(o)) return;
+    const char* o3 = *reinterpret_cast<const char* const*>(static_cast<const char*>(o) + 0x40);
+    if (!o3 || IsBadReadPtr(o3 + 0x14, 48) || (o3 == g_ease.obj3d && now_s() - g_ease.t0 < 0.5)) return;
+    g_ease.obj3d = o3, g_ease.t0 = g_ease.grip_t = g_frame_t, g_ease.from_ground = g_ease_from_ground;
+    g_ease.frame_t = -1, g_ease.have_last = false, g_ease.restarts = 0;
+    if (g_ease.from_ground) memcpy(g_ease.from, o3 + 0x14, sizeof(g_ease.from));
+    else to_hand_axes(reinterpret_cast<const float*>(o3 + 0x14), g_ease.from);
+}
+struct Quat {
+    float w, x, y, z;
+};
+Quat quat_of(const float r[9]) {  // (rows of a rotation)
+    Quat q;
+    const float t = r[0] + r[4] + r[8];
+    if (t > 0) {
+        const float s = std::sqrt(t + 1.0f) * 2.0f;
+        q = {0.25f * s, (r[5] - r[7]) / s, (r[6] - r[2]) / s, (r[1] - r[3]) / s};
+    } else if (r[0] > r[4] && r[0] > r[8]) {
+        const float s = std::sqrt(1.0f + r[0] - r[4] - r[8]) * 2.0f;
+        q = {(r[5] - r[7]) / s, 0.25f * s, (r[3] + r[1]) / s, (r[6] + r[2]) / s};
+    } else if (r[4] > r[8]) {
+        const float s = std::sqrt(1.0f + r[4] - r[0] - r[8]) * 2.0f;
+        q = {(r[6] - r[2]) / s, (r[3] + r[1]) / s, 0.25f * s, (r[7] + r[5]) / s};
+    } else {
+        const float s = std::sqrt(1.0f + r[8] - r[0] - r[4]) * 2.0f;
+        q = {(r[1] - r[3]) / s, (r[6] + r[2]) / s, (r[7] + r[5]) / s, 0.25f * s};
+    }
+    return q;
+}
+void rows_of(const Quat& q, float r[9]) {
+    const float w = q.w, x = q.x, y = q.y, z = q.z;
+    const float m[9] = {1 - 2 * (y * y + z * z), 2 * (x * y + w * z), 2 * (x * z - w * y),
+                        2 * (x * y - w * z), 1 - 2 * (x * x + z * z), 2 * (y * z + w * x),
+                        2 * (x * z + w * y), 2 * (y * z - w * x), 1 - 2 * (x * x + y * y)};
+    memcpy(r, m, sizeof(m));
+}
+Quat slerp(Quat a, Quat b, float t) {
+    float d = a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z;
+    if (d < 0) b = {-b.w, -b.x, -b.y, -b.z}, d = -d;
+    float ka = 1 - t, kb = t;
+    if (d < 0.9995f) {
+        const float th = std::acos(std::clamp(d, -1.0f, 1.0f)), sn = std::sin(th);
+        ka = std::sin((1 - t) * th) / sn, kb = std::sin(t * th) / sn;
+    }
+    Quat q{a.w * ka + b.w * kb, a.x * ka + b.x * kb, a.y * ka + b.y * kb, a.z * ka + b.z * kb};
+    const float l = std::sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
+    return l > 1e-9f ? Quat{q.w / l, q.x / l, q.y / l, q.z / l} : a;
+}
+// Unit rows of a matrix's rotation; false if degenerate.
+bool unit_rows(const float* m, float* r) {
+    for (int i = 0; i < 3; ++i) {
+        const float l = std::sqrt(m[i * 3] * m[i * 3] + m[i * 3 + 1] * m[i * 3 + 1] + m[i * 3 + 2] * m[i * 3 + 2]);
+        if (l < 1e-9f) return false;
+        for (int k = 0; k < 3; ++k) r[i * 3 + k] = m[i * 3 + k] / l;
+    }
+    return true;
+}
+// Has where it is drawn (the hand's axes) jumped between two frames? Over 3 cm or 10 degrees.
+bool ease_jumped(const float* a, const float* b) {
+    const float dx = a[9] - b[9], dy = a[10] - b[10], dz = a[11] - b[11];
+    if (std::sqrt(dx * dx + dy * dy + dz * dz) > 0.03f * g_rig_scale) return true;
+    float ra[9], rb[9];
+    if (!unit_rows(a, ra) || !unit_rows(b, rb)) return false;
+    float worst = 1;  // (the least cosine between matching axes)
+    for (int i = 0; i < 3; ++i) worst = std::min(worst, ra[i * 3] * rb[i * 3] + ra[i * 3 + 1] * rb[i * 3 + 1] + ra[i * 3 + 2] * rb[i * 3 + 2]);
+    return worst < 0.985f;  // (cos 10 degrees)
+}
+// m: as it would be drawn now; eased toward it from where it lay (or was last drawn, after a jump).
+// False when not easing.
+bool grab_ease_apply(const void* obj3d, float* m) {
+    if (!g_ease.obj3d || obj3d != g_ease.obj3d || g_set.grab_ease_s <= 0) return false;
+    if (g_frame_t - g_ease.grip_t > 0.15 && hand_free(game_hand_state()) && !(g_prehold.object && g_prehold.obj3d == obj3d)) {
+        BWLOG("hands: grab ease ends: the game's hand didn't take it");
+        g_ease.obj3d = nullptr;
+        return false;
+    }
+    if (!g_rmb || g_frame_t - g_ease.grip_t > 1.5) {  // (let go, or long in the hand: done)
+        const float u = float((g_frame_t - g_ease.t0) / g_set.grab_ease_s);
+        BWLOG("hands: grab ease ends (%s) %.0f ms after the grip, %d times afresh%s", g_rmb ? "long in the hand" : "let go",
+              (g_frame_t - g_ease.grip_t) * 1000.0, g_ease.restarts, u < 1.0f ? ", still easing" : "");
+        g_ease.obj3d = nullptr;
+        return false;
+    }
+    float to[12], out[12];
+    if (g_ease.from_ground) memcpy(to, m, sizeof(to));
+    else to_hand_axes(m, to);
+    const bool new_frame = g_frame_t != g_ease.frame_t;
+    if (new_frame && g_ease.have_last && !g_ease.from_ground && ease_jumped(g_ease.last_to, to)) {
+        memcpy(g_ease.from, g_ease.last_out, sizeof(g_ease.from));
+        g_ease.t0 = g_frame_t, ++g_ease.restarts;
+        BWLOG("hands: grab ease afresh %.0f ms after the grip: it jumped %.2f m in the hand", (g_frame_t - g_ease.grip_t) * 1000.0,
+              std::sqrt((to[9] - g_ease.last_to[9]) * (to[9] - g_ease.last_to[9]) + (to[10] - g_ease.last_to[10]) * (to[10] - g_ease.last_to[10]) +
+                        (to[11] - g_ease.last_to[11]) * (to[11] - g_ease.last_to[11])) / g_rig_scale);
+    }
+    const auto remember = [&](const float* drawn) {
+        if (!new_frame) return;
+        g_ease.frame_t = g_frame_t, g_ease.have_last = true;
+        memcpy(g_ease.last_to, to, sizeof(to));
+        memcpy(g_ease.last_out, drawn, sizeof(g_ease.last_out));
+    };
+    const float u = float((g_frame_t - g_ease.t0) / g_set.grab_ease_s);
+    if (u >= 1.0f || u < 0) {  // (settled: drawn as it is, watched for a jump)
+        remember(to);
+        return false;
+    }
+    const float e = 1.0f - (1.0f - u) * (1.0f - u) * (1.0f - u);
+    float ra[9], rb[9], len[3];
+    for (int r = 0; r < 3; ++r) {
+        const float* a = g_ease.from + r * 3;
+        const float* b = to + r * 3;
+        const float la = std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+        const float lb = std::sqrt(b[0] * b[0] + b[1] * b[1] + b[2] * b[2]);
+        if (la < 1e-9f || lb < 1e-9f) return false;
+        for (int k = 0; k < 3; ++k) ra[r * 3 + k] = a[k] / la, rb[r * 3 + k] = b[k] / lb;
+        len[r] = la + (lb - la) * e;
+    }
+    float rr[9];
+    const auto det = [](const float* r) { return r[0] * (r[4] * r[8] - r[5] * r[7]) - r[1] * (r[3] * r[8] - r[5] * r[6]) + r[2] * (r[3] * r[7] - r[4] * r[6]); };
+    if (det(ra) > 0 && det(rb) > 0) rows_of(slerp(quat_of(ra), quat_of(rb), e), rr);
+    else memcpy(rr, rb, sizeof(rr));  // (a mirrored one: its turn as it is drawn now)
+    for (int r = 0; r < 3; ++r)
+        for (int k = 0; k < 3; ++k) out[r * 3 + k] = rr[r * 3 + k] * len[r];
+    for (int k = 0; k < 3; ++k) out[9 + k] = g_ease.from[9 + k] + (to[9 + k] - g_ease.from[9 + k]) * e;
+    remember(out);
+    if (g_ease.from_ground) memcpy(m, out, sizeof(out));
+    else from_hand_axes(out, m);
+    return true;
+}
+// Its drawn place against the palm (the left eye, as it is drawn): how far, and its turn in the hand's
+// axes since the last frame.
+void trace_drawn(const float* m) {
+    GripTrace& g = g_trace;
+    const double now = now_s(), t = now - g.t0;
+    if (g.first_drawn < 0) g.first_drawn = now;
+    Vec3 c{m[9], m[10], m[11]};
+    for (int k = 0; k < 3; ++k) c = c + Vec3{m[k * 3], m[k * 3 + 1], m[k * 3 + 2]} * g.off_local[k];
+    const float dist = vr::length(c - g_near.palm) / g_rig_scale;
+    Vec3 gc;
+    float gr = 0;
+    const float game = g.object && bounding_sphere(g.object, nullptr, gc, gr) ? vr::length(gc - g_near.palm) / g_rig_scale : -1.0f;
+    const Vec3 ax[3] = {vr::normalize(g_near.x), vr::normalize(g_near.y), vr::normalize(g_near.z)};
+    float rel[9];
+    for (int r = 0; r < 3; ++r) {
+        const Vec3 row = vr::normalize(Vec3{m[r * 3], m[r * 3 + 1], m[r * 3 + 2]});
+        for (int k = 0; k < 3; ++k) rel[r * 3 + k] = vr::dot(row, ax[k]);
+    }
+    float turn = 0;
+    char f[96];
+    float pos[3];  // (its middle from the palm in the hand's axes: a move along the palm counts as much as one off it)
+    for (int k = 0; k < 3; ++k) pos[k] = vr::dot(c - g_near.palm, ax[k]) / g_rig_scale;
+    if (g.have_last) {
+        float tr = 0;
+        for (int i = 0; i < 9; ++i) tr += rel[i] * g.last_rel[i];
+        turn = std::acos(std::clamp((tr - 1.0f) * 0.5f, -1.0f, 1.0f)) / vr::kDegToRad;
+        const float step = std::sqrt((pos[0] - g.last_pos[0]) * (pos[0] - g.last_pos[0]) + (pos[1] - g.last_pos[1]) * (pos[1] - g.last_pos[1]) +
+                                     (pos[2] - g.last_pos[2]) * (pos[2] - g.last_pos[2]));
+        if ((step > 0.03f || turn > 10.0f) && g.njumps < 6) {
+            ++g.njumps;
+            snprintf(f, sizeof(f), "%s+%d ms %.2f m / %.0f deg", g.njumps == 1 ? ": " : ", ", int(t * 1000.0), step, turn);
+            g.jumps += f;
+        }
+    }
+    g.last_dist = dist, g.have_last = true;
+    memcpy(g.last_rel, rel, sizeof(rel));
+    memcpy(g.last_pos, pos, sizeof(pos));
+    if (g_grip_trace >= 2 && g.frames.size() < 4000) {
+        snprintf(f, sizeof(f), " %d:%u %.2f/%.2f %.0f %.2f%s", int(t * 1000.0), game_hand_state(), dist, game, turn, stereo::drawn_hand_closure(),
+                 g_prehold.object && g_prehold.obj3d == g.obj3d ? "p" : "");
+        g.frames += f;
+    }
+}
+// Once a frame, after the hand's update.
+void grip_trace_tick(float squeeze) {
+    const double now = now_s();
+    if (squeeze < 0.2f) g_squeeze_low_at = now;
+    if (g_near.on) {
+        g_palm_seen.push_back({now, g_near.palm});
+        if (g_touch.object && now - g_touch.t < 0.02 && (g_touch_seen.empty() || g_touch_seen.back().object != g_touch.object || now - g_touch_seen.back().t > 0.02))
+            g_touch_seen.push_back({g_touch.t, g_touch.object, g_touch.centre, g_touch.radius});
+    }
+    while (!g_palm_seen.empty() && now - g_palm_seen.front().first > 0.5) g_palm_seen.pop_front();
+    while (!g_touch_seen.empty() && now - g_touch_seen.front().t > 0.5) g_touch_seen.pop_front();
+    GripTrace& g = g_trace;
+    if (!g.on) return;
+    const double t = now - g.t0;
+    const uint32_t st = game_hand_state();
+    if (st == 3 && g.taking < 0) g.taking = now;
+    if (st == kHandStateHolding && g.holding < 0) g.holding = now;
+    // (What the game takes: its interface's object as it takes it, or what it holds once named.)
+    if ((st == 3 || st == kHandStateHolding) && g.named < 0) {
+        void* first = first_in_hand();
+        if (first && !IsBadReadPtr(first, 0x44)) {
+            if (first != g.object) trace_adopt(first);
+            g.named = now;
+        } else if (!g.object) {
+            const char* gi = static_cast<const char*>(game_interface());
+            void* o = gi && !IsBadReadPtr(gi + 0x400, 4) ? *reinterpret_cast<void* const*>(gi + 0x400) : nullptr;
+            trace_adopt(o ? o : g_prehold.object);
+        }
+    }
+    const float close = stereo::drawn_hand_closure();
+    if (close >= 0.5f && g.closed50 < 0) g.closed50 = now;
+    if (close >= 0.9f && g.closed90 < 0) g.closed90 = now;
+    if (t > 1.5) return grip_trace_end("1.5 s");
+    if (g.named > 0 && now - g.named > 0.35) return grip_trace_end("held");
+    if (t > 0.5 && st != 3 && st != kHandStateHolding && !g_rmb) return grip_trace_end(g.holding > 0 ? "let go" : "nothing taken");
 }
 // A shake with the leash in the hand that the game didn't take (a second on, the leash still in the
 // hand): the leash is dropped as the game's own drop would (packet 0x5B). (Player, 2026-11-08: a frozen
@@ -4645,8 +5286,7 @@ struct WristPanel {
 WristPanel g_wrist;
 // The pointing hand's index fingertip from the palm (along the fingers, to the thumb's side, out of the palm): as
 // the god hand is drawn, 16.5 cm out (the gestures' pen, 9 cm, is at its knuckles; harness pictures, 2026-11-26).
-// hands wrist_tip <cm> <cm> <cm>.
-float g_wrist_tip_cm[3] = {17.0f, 1.5f, 0.0f};  // (16.5, 2.5, -1.5 sat "a little bit over" the finger; player, 11-27)
+// g_wrist_tip_cm (with the tuning panel's lines, above).
 int g_wrist_log_near = 0;
 Vec3 wrist_tip() {
     const float k = 0.01f * g_rig_scale, side = g_set.dominant == vr::kLeft ? -1.0f : 1.0f;  // (a left hand: mirrored)
@@ -4702,7 +5342,15 @@ void wrist_update(const EyeView& view) {
     const Vec3 eye = view.pos;
     WristPanel& w = g_wrist;
     NearHand nh;
-    const bool tracked = g_wrist_on && !g_cinema && !g_ui_pointing && game::game_instance() && second_hand(nh);
+    // (Not under one of the game's menus, gone at once as one opens: they came up with the back of the hand looked
+    // at under the pause menu, the hand itself hidden; player, 2026-11-28.)
+    const bool menu = ui::menu_open();
+    const bool tracked = g_wrist_on && !g_cinema && !g_ui_pointing && !menu && game::game_instance() && second_hand(nh);
+    if (menu && w.shown) {
+        w.shown = false, w.since = now_s(), w.armed = -1;
+        static int told = 0;
+        if (told++ < 3) BWLOG("hands: wrist: the controls hidden: a menu is up");
+    }
     // Looked at as a watch is: the back of the other hand turned toward the eyes (0.6), within 70 cm of them and
     // within 40 degrees of where the head points; hidden past 0.4, 85 cm or 55 degrees; after 0.15 s. (It came
     // up with the hand turned over anywhere, not looked at; player, 2026-11-26. Then 50 cm and 35 degrees were too
@@ -4771,6 +5419,7 @@ namespace {
 void villager_labels_frame();
 }
 void update(const Controller ctl[2], const WorldFrame& wf, const EyeView& pick_eye) {
+    g_frame_t = now_s();
     g_gg_view = pick_eye, g_gg_view_ok = true;
     villager_labels_frame();
     shake_leash_check();
@@ -4957,7 +5606,15 @@ void update(const Controller ctl[2], const WorldFrame& wf, const EyeView& pick_e
         const float dt = last_t ? float(std::min(0.1, t - last_t)) : 0.0f;
         last_t = t;
         const float step = g_set.blend_time > 0 ? dt / g_set.blend_time : 1.0f;
-        g_near.blend = std::clamp(g_near.blend + (g_near.on ? step : -step), 0.0f, 1.0f);
+        // (Under one of the game's menus, and for a moment after it closes, at once both ways: the hand isn't drawn
+        // under a menu, and eased it came back from the laser's spot out on the land as Continue Game closed the
+        // menu, flying off and back; player, 2026-11-28.)
+        static double menu_seen_at = -10;
+        if (ui::menu_open()) menu_seen_at = t;
+        const bool at_once = g_menu_hand_at_once && t - menu_seen_at < 0.3;
+        if (at_once && g_near.on && g_near.blend < 1.0f && g_menu_close_log > 0)
+            --g_menu_close_log, BWLOG("hands: the hand back at the controller at once (blend %.2f, %.2f s after a menu)", g_near.blend, t - menu_seen_at);
+        g_near.blend = at_once ? (g_near.on ? 1.0f : 0.0f) : std::clamp(g_near.blend + (g_near.on ? step : -step), 0.0f, 1.0f);
         // Target wrist frame from the controller's grip pose.
         const Basis gr = wf.base_rot.compose(c.grip.rot);
         // Fingers: a little below the controller's axis, as a hand holds it.
@@ -5357,8 +6014,13 @@ void update(const Controller ctl[2], const WorldFrame& wf, const EyeView& pick_e
         // 2D takes the mouse position in its own layout pixels.
         g_ptr.cursor_x = g_ui_x, g_ptr.cursor_y = g_ui_y;
         g_ptr.cursor_ok = true;
-        input::set_vr_cursor(true, g_ptr.cursor_x, g_ptr.cursor_y);
-        push_cursor(g_ptr.cursor_x, g_ptr.cursor_y);
+        long mx = g_ptr.cursor_x, my = g_ptr.cursor_y;  // (the game's mouse: held at a press or release until the menu has it)
+        if (g_menu_latch.on) {
+            if (g_cinema || !ui::menu_open() || ui::menu_frames_drawn() - g_menu_latch.drawn >= 3 || now_s() - g_menu_latch.t > 0.5) g_menu_latch.on = false;
+            else mx = g_menu_latch.x, my = g_menu_latch.y;
+        }
+        input::set_vr_cursor(true, mx, my);
+        push_cursor(mx, my);
         g_cursor_on = true;
     } else if (!g_cutscene && project(pick_eye, cursor_point, sx, sy, Z)) {
         g_ptr.cursor_x = std::lround(sx);
@@ -5443,8 +6105,11 @@ void update(const Controller ctl[2], const WorldFrame& wf, const EyeView& pick_e
         static PendingPop bubble_press;  // a trigger press on a bubble: a tap pops it, a hold picks it up
         static bool pulled_before = false;
         const uint32_t hs_now = game_hand_state();
+        // (Not with the laser on a menu or the screen: the trigger is its click. With a charged miracle in the hand the
+        // pull went to the miracle, poured while held, and the menu never had the click; with a bubble held, it was let
+        // go of to be popped; harness, 2026-11-27.)
         if (pulled && !pulled_before && (hs_now == kHandStateHolding || hs_now == kHandStateCharged) && g_game_hand &&
-            g_set.pop_with_trigger) {
+            g_set.pop_with_trigger && !g_ui_pointing) {
             void* status = *reinterpret_cast<void**>(static_cast<char*>(g_game_hand) + 0x4850);
             void* held = status ? *reinterpret_cast<void**>(static_cast<char*>(status) + 0x120) : nullptr;
             void* gi = game_interface();
@@ -5746,15 +6411,17 @@ void update(const Controller ctl[2], const WorldFrame& wf, const EyeView& pick_e
     // the grip's catch below. Looked for only as the grip closes.)
     bool living_near = false;
     void* scoop_above = nullptr;  // (a field or a pile whose column the palm is in, high over it)
+    void* passed = nullptr;       // (what the palm passed just before the grip, within grab_grace_ms)
     {
         static bool squeezed_before = false;
         const bool squeezed_now = c.squeeze > g_set.squeeze_down;
         if (squeezed_now && !squeezed_before && !(touching && living_or_tree(g_touch.object)) && g_hand_picks && g_set.living_grip_m > 0)
             living_near = nearest_living(g_set.living_grip_m * g_rig_scale) != nullptr;
-        if (squeezed_now && !squeezed_before && !touching && !living_near && g_hand_picks) scoop_above = scoop_below_palm();
+        if (squeezed_now && !squeezed_before && !touching && !living_near && g_hand_picks) passed = passed_within_grace();
+        if (squeezed_now && !squeezed_before && !touching && !living_near && !passed && g_hand_picks) scoop_above = scoop_below_palm();
         squeezed_before = squeezed_now;
     }
-    const bool can_press = g_fight || !g_near.on || ((g_near.in_reach || touching || living_near || scoop_above) && g_near.blend >= 1.0f) ||
+    const bool can_press = g_fight || !g_near.on || ((g_near.in_reach || touching || living_near || scoop_above || passed) && g_near.blend >= 1.0f) ||
                            game_hand_state() == kHandStateHolding;
     static bool grip = false;
     {   // (Logged: grips with the hand at the controller, against the nearest thing in flight, to see
@@ -5762,6 +6429,7 @@ void update(const Controller ctl[2], const WorldFrame& wf, const EyeView& pick_e
         static bool squeezed_was = false;
         const bool squeezed = c.squeeze > g_set.squeeze_down;
         if (squeezed && !squeezed_was && g_near.on && game_hand_state() != kHandStateHolding) {
+            grip_trace_start();
             const char* list = *reinterpret_cast<const char* const*>(0xD47814);  // PhysicsObject array, 0x1DC each
             const int n = *reinterpret_cast<const int*>(0xD47818);
             float best = 1e9f;
@@ -5910,7 +6578,14 @@ void update(const Controller ctl[2], const WorldFrame& wf, const EyeView& pick_e
         }
         pour_was = g_pouring;
         const bool flinging = false;  // (the flick isn't the throw: see Fling)
-        bool want = grip || pet_press || (trigger && trigger_taps) || g_pouring || (trigger && g_fight) || flinging;
+        // (On one of the game's menus the grip doesn't press the game's right button: the menus take any button held
+        // as the mouse held down, so a squeezed grip swallowed every click of the trigger, and its own release clicked
+        // whatever it was over. A grip begun there stays spent until let go of. On the cinema screen it is still the
+        // right button. A button already down as the laser came onto the menu is left as it is.)
+        static bool grip_spent = false;
+        if (!grip) grip_spent = false;
+        else if (!g_rmb && g_ui_pointing && !g_cinema && g_set.menu_grip_off) grip_spent = true;
+        bool want = (grip && !grip_spent) || pet_press || (trigger && trigger_taps) || g_pouring || (trigger && g_fight) || flinging;
         g_pet_pressing = pet_press || now_s() - pet_release_at < 0.25;  // (and its release: no sending either)
         if (want && !g_rmb) rmb_down_at = now_s(), from_grip = grip;
         if (!want && g_rmb && from_grip && leash_hand && now_s() - rmb_down_at < 0.3)
@@ -5964,6 +6639,19 @@ void update(const Controller ctl[2], const WorldFrame& wf, const EyeView& pick_e
     // (Not for petting's own press: the "touched" object then is whatever else the palm is in,
     // near the temple the temple itself, and latching that shut the creature out.)
     if (g_rmb && !was_rmb && touching && g_hand_picks && !g_petting) g_latch = {g_touch.object, now_s()};
+    // Nothing touched now, but the palm passed something a moment ago (a grip as the hand sweeps by: the
+    // palm had gone past by the time the grip closed, "touching 0" in the playtests' logs): that is taken.
+    if (g_rmb && !was_rmb && !touching && passed && g_hand_picks && !g_petting) {
+        Vec3 pc;
+        float pr = 0;
+        bounding_sphere(passed, nullptr, pc, pr);
+        const double ago = now_s() - g_touch.t;
+        g_latch = {passed, now_s(), true};
+        g_touch = {now_s(), passed, pc, pr, vr::length(g_near.palm - pc)};
+        if (g_trace.on) g_trace.passed_ms = float(ago * 1000.0), trace_adopt(passed);
+        BWLOG("hands: grip: nothing touched now; %s the palm passed %.0f ms before (%.2f m outside it now) taken", class_name(passed), ago * 1000.0,
+              (vr::length(g_near.palm - pc) - pr) / g_rig_scale);
+    }
     // Nothing touched as the grip closes: the nearest person, animal or tree within a wider reach is
     // taken (playtest 2026-11-01: children running about were taken about 1 in 3; they had moved
     // out of the touch range by the time the grip closed). [hands] living_grip_cm.
@@ -5995,6 +6683,22 @@ void update(const Controller ctl[2], const WorldFrame& wf, const EyeView& pick_e
               (g_near.palm.y - std::max(0.0f, ground_height(g_near.palm.x, g_near.palm.z))) / g_rig_scale);
     }
     if (g_petting) g_latch.object = nullptr;
+    if (g_rmb && !was_rmb && g_latch.object && g_hand_picks) grab_ease_start(g_latch.object);
+    if (g_rmb && !was_rmb) g_grab_up = {}, g_kept_turn = {};  // (a new grip: what it brings into the hand takes its up side and turn afresh)
+    // (A scaffold gripped (or the game's picker's choice: one is often not touched): its turn in the hand as it
+    // lay, kept once the game holds it; it has no pick-up at the palm to take it.)
+    if (void* sc = g_latch.object ? g_latch.object : g_picked; g_rmb && !was_rmb && sc && is_scaffold(sc) && g_near.on && g_set.grab_keep_turn) {
+        const char* o3 = *reinterpret_cast<const char* const*>(static_cast<const char*>(sc) + 0x40);
+        if (o3 && !IsBadReadPtr(o3 + 0x14, 48)) {
+            const float* m = reinterpret_cast<const float*>(o3 + 0x14);
+            const Vec3 ax[3] = {vr::normalize(g_near.x), vr::normalize(g_near.y), vr::normalize(g_near.z)};
+            g_kept_turn.obj3d = o3;
+            for (int r = 0; r < 3; ++r) {
+                const Vec3 u = vr::normalize(Vec3{m[r * 3], m[r * 3 + 1], m[r * 3 + 2]});
+                for (int j = 0; j < 3; ++j) g_kept_turn.turn_hand[r * 3 + j] = vr::dot(u, ax[j]);
+            }
+        }
+    }
     // (Not when the grip opens for a hand-over: the scoop's "put it down" then dropped the pile the
     // creature was taking, and the game crashed in the creature's state some time later, a bad_cast
     // in Creature::ProcessState; player, 2026-10-31.)
@@ -6236,6 +6940,7 @@ void update(const Controller ctl[2], const WorldFrame& wf, const EyeView& pick_e
         }
     }
     prehold_update();
+    grip_trace_tick(c.squeeze);
     if (g_after_launch.obj3d) {
         const double age = now_s() - g_after_launch.t0;
         float* m = IsBadWritePtr(const_cast<char*>(g_after_launch.obj3d) + 0x14, 48) ? nullptr
@@ -6371,6 +7076,14 @@ bool near_hand(NearHand& out) {
     // A grip closed on nothing (the game's hand free, no press made): a fist.
     out.pose = g_set.fist_on_grip && g_near.blend >= 1.0f && g_fist[g_hand] && !g_rmb && hand_free(game_hand_state())
                    ? HandPose::kFist : HandPose::kGame;
+    // Something in the hand from the grip (the game taking or holding it, or drawn at the palm before it
+    // does): the fingers closed round it at once (grab_fingers). The game's own hand was drawn open through
+    // its pick-up (its squash, about 0.15 s, drawn as just before), while a grip on nothing made a fist at once.
+    if (g_set.grab_fingers && g_near.blend >= 1.0f && g_rmb && (g_fist[g_hand] || g_trigger_grab) && !g_petting && !leash_in_hand() &&
+        held_kind() != 2) {
+        const uint32_t st = game_hand_state();
+        if (st == 3 || st == kHandStateHolding || g_prehold.object) out.pose = HandPose::kHold;
+    }
     // Drawing a gesture with B held: the hand points, the pen at the fingertip (player, 2026-10-27).
     if (g_set.point_to_draw && g_gd.on && g_near.blend >= 1.0f) out.pose = HandPose::kPoint;
     if (g_zap && g_near.blend >= 1.0f) out.pose = HandPose::kPoint;  // (lightning: pointed with the finger)
@@ -6439,6 +7152,8 @@ bool second_hand(NearHand& out) {
 }
 
 double last_tap_at() { return g_last_tap_at; }
+double clock_probe() { return now_s(); }
+void menu_tick(float amplitude) { vr::openvr::haptic(g_hand, 0.012f, 200.0f, amplitude); }
 // What the grip would take now, to light it up: the thing the palm is on (or a pile or field below
 // it), or what the laser is on. Only things with an interaction of their own (player, 2026-10-19:
 // "less gamey" for what the hand simply picks up): a store's piles and fields, and what is tapped
@@ -7069,12 +7784,16 @@ void draw_wrist(IDirect3DDevice7* dev, const EyeView& eye) {
         if (text_w > 2 * (b.half_w - 0.006f * m)) h *= 2 * (b.half_w - 0.006f * m) / text_w;
         draw_label(dev, eye, tex, c + f * (-0.0005f * m), h, appear, &r, &u);
     }
-    if (w.tip_on) {  // (the fingertip: a gold dot, over all, 7 mm across)
+    if (w.tip_on) {  // (the fingertip: a gold dot, over all, 7 mm across; its size and brightness tuned, g_wrist_dot_*)
         std::vector<Vtx> dot;
         Vec3 dr, du, df;
         upright_axes(eye, w.tip, dr, du, df);
-        const float s = 0.0035f * m;
-        const DWORD gold = argb(0xFFD040, 1.0f), edge = argb(0xFFD040, 0.0f);
+        const float s = 0.0005f * g_wrist_dot_mm * m;
+        // Up to 100% the gold fades in; past it, toward white (70% of the way at 300%) and its soft edge filled in.
+        const float b = g_wrist_dot_bright, over = std::clamp((b - 1.0f) / 2.0f, 0.0f, 1.0f);
+        const auto mix = [&](int sh) { const int g = (0xFFD040 >> sh) & 0xFF; return DWORD(g + (255 - g) * 0.7f * over + 0.5f) << sh; };
+        const DWORD rgb = mix(16) | mix(8) | mix(0);
+        const DWORD gold = argb(rgb, std::min(1.0f, b)), edge = argb(rgb, 0.8f * over);
         for (int i = 0; i < 8; ++i) {  // (a little disc: a fan of eight)
             const float a0 = 6.2831853f * float(i) / 8.0f, a1 = 6.2831853f * float(i + 1) / 8.0f;
             const Vec3 q[4] = {w.tip, w.tip, w.tip + (dr * std::cos(a0) + du * std::sin(a0)) * s, w.tip + (dr * std::cos(a1) + du * std::sin(a1)) * s};
@@ -7757,17 +8476,22 @@ void rig_reset() {
 void set_game_resisting(bool resisting) { g_resisting = resisting; }
 bool rig_anchored() { return g_rig.init; }
 float rig_scale() { return g_rig.scale; }
-// Where each kind of person or animal sits in the hand (playtest 2026-11-01 evening, dialled in by
-// the player: a person 1 cm out from the palm and 5 toward the fingers, a sheep 2 / 10, a cow 0 / 4,
-// a horse 5 / 14 and 5 up). The tuning panel's "Held ..." lines edit the kind in the hand (its values
-// are g_set.held_living_* while it is held); each kind is kept in bwvr.ini's [held], "out,fwd,up" in cm.
+// Where each kind of person or animal sits in the hand, as the player dialled them in (cm out from the
+// palm, toward the fingers, up; playtest 2026-11-01 evening, then the player's [held] by 2026-11-28: a
+// person 4 / 5, a sheep 5 / 11 / 3, a cow 3 / 4, a horse 7 / 14 / 2, poo 3 / 4, a pig 2 / 8, a rock 0 / 6);
+// a tree by its base (2026-11-28d: "it should be like you're holding them from the base where the root
+// is"; the player's 6 / 2 / -10, 2026-11-28e). The tuning panel's "Held ..." lines edit the kind in the hand (its values are g_set.held_living_*
+// while it is held, or coming into the hand); each kind is kept in bwvr.ini's [held], "out,fwd,up" in cm.
 struct KindPlace {
     std::wstring name;
     float out, fwd, up;  // metres
 };
+constexpr float TREE_OUT = 0.06f, TREE_FWD = 0.02f, TREE_UP = -0.10f;  // (the player's: "like I'm holding it right above the root", 2026-11-28e)
 std::vector<KindPlace> g_kind_places = {
-    {L"Villager", 0.01f, 0.05f, 0.0f}, {L"Sheep", 0.02f, 0.10f, 0.0f}, {L"Cow", 0.0f, 0.04f, 0.0f}, {L"Horse", 0.05f, 0.14f, 0.05f},
+    {L"Villager", 0.04f, 0.05f, 0.0f}, {L"Sheep", 0.05f, 0.11f, 0.03f}, {L"Cow", 0.03f, 0.04f, 0.0f}, {L"Horse", 0.07f, 0.14f, 0.02f},
+    {L"Poo", 0.03f, 0.04f, 0.0f}, {L"Pig", 0.02f, 0.08f, 0.0f},
     {L"Rock", 0.0f, 0.06f, 0.0f},  // (2026-11-13: a rock caught up with the hand over half a second, jumping about)
+    {L"Tree", TREE_OUT, TREE_FWD, TREE_UP},  // (its base from the palm: where the game held it, 2026-11-28)
 };
 constexpr KindPlace kAnimalDefault{L"", 0.02f, 0.08f, 0.0f};
 std::wstring g_cur_kind;  // the kind whose values g_set.held_living_* hold now ("" none yet)
@@ -7805,6 +8529,11 @@ void held_kinds_save() {
 // The held thing's kind: its class without RTTI's decoration ("Sheep"); any villager "Villager".
 std::wstring kind_of(const void* held) {
     if (is_a(held, ".?AVVillager@@")) return L"Villager";
+    if (is_tree(held)) return L"Tree";
+    // (A scaffold is held as a rock is, in the rock's place, against the palm in the turn it was taken in:
+    // "scaffolds are like a really uniform shape where they should just be picked up from whatever angle I
+    // grab them from"; player, 2026-11-28.)
+    if (is_scaffold(held)) return L"Rock";
     std::string n = class_name(held);
     if (n.rfind(".?AV", 0) == 0) n = n.substr(4);
     if (n.size() > 2 && n.compare(n.size() - 2, 2, "@@") == 0) n.resize(n.size() - 2);
@@ -7825,7 +8554,7 @@ void sync_held_kind(const void* held) {
 }
 std::wstring held_kind_name() {
     if (g_cur_kind.empty()) return L"person/animal";
-    return g_cur_kind == L"Villager" ? L"person" : g_cur_kind;
+    return g_cur_kind == L"Villager" ? L"person" : g_cur_kind == L"Tree" ? L"tree" : g_cur_kind == L"Scaffold" ? L"scaffold" : g_cur_kind;
 }
 int held_kind() {
     if (!g_game_hand || IsBadReadPtr(static_cast<char*>(g_game_hand) + 0x4850, 4)) return 0;
@@ -7837,6 +8566,15 @@ int held_kind() {
         sync_held_kind(held);
         return 3;
     }
+    // (A tree, held by its base: 4; a scaffold, held as a rock: 5.)
+    if (held && is_tree(held)) {
+        sync_held_kind(held);
+        return 4;
+    }
+    if (held && is_scaffold(held)) {
+        sync_held_kind(held);
+        return 5;
+    }
     if (!held || !is_a(held, ".?AVLiving@@")) return 0;
     sync_held_kind(held);
     return 1;
@@ -7845,9 +8583,9 @@ void give_miracle(int type) {
     if (type >= 0 && type < 30) g_give_type = type;
 }
 HeldPlace held_place(int kind) {
-    if (kind == 1) return {g_set.held_living_place, 0.0f, g_set.held_living_fwd, g_set.held_living_up, g_set.held_living_out};
+    if (kind == 1 || kind == 4) return {g_set.held_living_place, 0.0f, g_set.held_living_fwd, g_set.held_living_up, g_set.held_living_out};
     // (A rock: its middle out by half its half-thickness, the fingers closed on it.)
-    if (kind == 3) return {g_set.held_living_place, 0.5f, g_set.held_living_fwd, g_set.held_living_up, g_set.held_living_out};
+    if (kind == 3 || kind == 5) return {g_set.held_living_place, 0.5f, g_set.held_living_fwd, g_set.held_living_up, g_set.held_living_out};
     return {true, g_set.held_miracle_out, g_set.held_miracle_fwd, g_set.held_miracle_up};
 }
 void set_game_hand(void* chand) { g_game_hand = chand; }
@@ -7923,6 +8661,21 @@ bool command(const std::string& k, std::istringstream& in) {
         in >> what;
         // (Kept out of the long chain below: the compiler's limit on nested blocks.)
         if (what == "mana_own") { in >> g_mana_own; return true; }
+        if (what == "grip_trace") { in >> g_grip_trace; return true; }
+        if (what == "grab_fingers") { in >> g_set.grab_fingers; return true; }
+        if (what == "grab_offer") { in >> g_set.grab_offer_latched; return true; }
+        if (what == "sfx_log") { in >> g_sfx_log; return true; }
+        if (what == "grab_turn") { in >> g_set.grab_keep_turn; return true; }
+        if (what == "grab_sound") { in >> g_set.grab_sound_at_grip; return true; }
+        if (what == "grab_rest") { in >> g_set.grab_rest_place; return true; }
+        if (what == "grab") {  // hands grab <grace ms> <at grip 0|1> <ease ms>: the grab's feel, to compare
+            int grace = 100, at = 0, ease = 0, ground = 0;
+            in >> grace >> at >> ease >> ground;
+            g_ease_from_ground = ground != 0;
+            g_set.grab_grace_s = float(grace) / 1000.0f, g_set.grab_at_grip = at != 0, g_set.grab_ease_s = float(ease) / 1000.0f;
+            BWLOG("hands: grab: grace %d ms, at the grip %d, ease %d ms", grace, at, ease);
+            return true;
+        }
         if (what == "beam_still") { in >> g_beam_still; return true; }
         if (what == "gg_checks") { in >> g_gg_check_drawn >> g_gg_check_sight; return true; }
         if (what == "gg_log") { in >> g_gg_log; return true; }
@@ -8017,7 +8770,7 @@ bool command(const std::string& k, std::istringstream& in) {
                         bounding_sphere(const_cast<char*>(o), nullptr, bc, br);
                         BWLOG("hands: object %p %s at (%.1f, +%.1f, %.1f)%s%s%s%s, sphere (%.1f, %.1f, %.1f) r %.1f", o, name, ox,
                               reinterpret_cast<const float*>(c)[2], oz, list ? " fixed" : "", tap ? " tappable" : "", applies ? " applies" : "",
-                              liftable(const_cast<char*>(o)) ? " liftable" : "",
+                              liftable(const_cast<char*>(o)) ? (liftable(const_cast<char*>(o), true) ? " liftable light" : " liftable") : "",
                               bc.x, bc.y, bc.z, br);
                     }
                 }
@@ -8327,7 +9080,14 @@ bool command(const std::string& k, std::istringstream& in) {
             in >> ms;
             g_dbg_lmb_until = now_s() + ms / 1000.0;
         }
-        else if (what == "grip_never_directs") in >> g_set.grip_never_directs;
+        else if (what == "grip_never_directs" || what == "menu_grip_off" || what == "menu_latch" || what == "menu_close_log" ||
+                 what == "menu_hand_at_once") {
+            if (what == "grip_never_directs") in >> g_set.grip_never_directs;
+            if (what == "menu_grip_off") in >> g_set.menu_grip_off;  // (debug: 0, the grip is the game's right button on the menus too)
+            if (what == "menu_latch") in >> g_menu_latch_on;  // (debug: 0, the game's mouse follows the laser through a click)
+            if (what == "menu_close_log") in >> g_menu_close_log;
+            if (what == "menu_hand_at_once") in >> g_menu_hand_at_once;
+        }
         else if (what == "throw_min_speed") in >> g_set.throw_min_speed_m_s;
         else if (what == "finger_pitch") in >> g_set.finger_pitch_deg;
         else if (what == "near_drag") in >> g_set.near_drag;
@@ -8462,9 +9222,73 @@ void* held_object_3d_now() { return held_object_3d_hand(); }
 bool prehold_draw(const void* obj3d, float* matrix) {
     PreHold& h = g_prehold;
     if (!h.object || !h.draw_only || !h.has_draw || obj3d != h.obj3d) return false;
-    matrix[9] = h.draw_at.x, matrix[10] = h.draw_at.y, matrix[11] = h.draw_at.z;
+    if (h.turn_locked) {  // (its turn as it came into the hand, turning with the hand; its middle at the palm)
+        const Vec3 ax[3] = {vr::normalize(g_near.x), vr::normalize(g_near.y), vr::normalize(g_near.z)};
+        Vec3 origin = h.draw_mid;
+        for (int r = 0; r < 3; ++r) {
+            const float len = std::sqrt(matrix[r * 3] * matrix[r * 3] + matrix[r * 3 + 1] * matrix[r * 3 + 1] + matrix[r * 3 + 2] * matrix[r * 3 + 2]);
+            const Vec3 row = (ax[0] * h.turn_hand[r * 3] + ax[1] * h.turn_hand[r * 3 + 1] + ax[2] * h.turn_hand[r * 3 + 2]) * len;
+            matrix[r * 3] = row.x, matrix[r * 3 + 1] = row.y, matrix[r * 3 + 2] = row.z;
+            origin = origin - row * h.off_local[r];
+        }
+        matrix[9] = origin.x, matrix[10] = origin.y, matrix[11] = origin.z;
+        // (A rock: where it will sit once the game holds it, from the first frame: drawn out from the palm by
+        // its size, it hung below the palm, then moved into it as the game named it; playtest 2026-11-28.)
+        if (g_set.grab_rest_place) stereo::rest_place(obj3d, matrix, h.kind);
+    } else if (!g_set.grab_rest_place || !stereo::hold_place(obj3d, matrix, h.kind)) {
+        // (Anything else: in its own hold, as the game has it now, turned onto the hand: into it as the game
+        // takes it. Kept where it was gripped, a tree wasn't held by its base, and a person held at the palm
+        // in the turn it had on the ground passed through the fingers; playtest 2026-11-28c.)
+        matrix[9] = h.draw_at.x, matrix[10] = h.draw_at.y, matrix[11] = h.draw_at.z;
+    }
     ++h.draws;
+    GripTrace& g = g_trace;
+    if (g.on && !g.object) trace_adopt(h.object);
+    if (g.on && g.at_palm < 0 && obj3d == g.obj3d) g.at_palm = now_s(), g.from_m = g.have_last ? g.last_dist : -1.0f;
     return true;
+}
+bool held_turn(const void* obj3d, float* matrix, bool take) {
+    if (!g_set.grab_keep_turn || !g_near.on || !obj3d) return false;
+    if (take && obj3d != g_kept_turn.obj3d && g_rmb) {  // (a scaffold: its turn as the game first has it in the hand, kept)
+        const Vec3 ax[3] = {vr::normalize(g_near.x), vr::normalize(g_near.y), vr::normalize(g_near.z)};
+        g_kept_turn.obj3d = static_cast<const char*>(obj3d);
+        for (int r = 0; r < 3; ++r) {
+            const Vec3 u = vr::normalize(Vec3{matrix[r * 3], matrix[r * 3 + 1], matrix[r * 3 + 2]});
+            for (int j = 0; j < 3; ++j) g_kept_turn.turn_hand[r * 3 + j] = vr::dot(u, ax[j]);
+        }
+        return true;
+    }
+    if (!g_kept_turn.obj3d || obj3d != g_kept_turn.obj3d) return false;
+    if (!g_rmb) {  // (let go: the game's from now on)
+        g_kept_turn = {};
+        return false;
+    }
+    const Vec3 ax[3] = {vr::normalize(g_near.x), vr::normalize(g_near.y), vr::normalize(g_near.z)};
+    for (int r = 0; r < 3; ++r) {
+        const float len = std::sqrt(matrix[r * 3] * matrix[r * 3] + matrix[r * 3 + 1] * matrix[r * 3 + 1] + matrix[r * 3 + 2] * matrix[r * 3 + 2]);
+        const float* t = g_kept_turn.turn_hand + r * 3;
+        const Vec3 row = (ax[0] * t[0] + ax[1] * t[1] + ax[2] * t[2]) * len;
+        matrix[r * 3] = row.x, matrix[r * 3 + 1] = row.y, matrix[r * 3 + 2] = row.z;
+    }
+    return true;
+}
+float grab_up_sign(const void* obj3d) {
+    // (Taken the first time it is asked for a thing, whatever brought it into the hand (the gloves' pull
+    // too, which has no pick-up at the palm), and kept till the next grip: asked afresh each frame, a tree
+    // pulled in with the gloves, its base 10 cm "up", jumped 20 cm and back as the palm turned to the
+    // ground and the hand's side came level; playtest 2026-11-28e.)
+    if (!obj3d) return 0.0f;
+    if (obj3d != g_grab_up.obj3d) g_grab_up = {static_cast<const char*>(obj3d), vr::normalize(g_near.x).y >= 0 ? 1.0f : -1.0f};
+    return g_grab_up.sign;
+}
+const void* grip_trace_object() { return g_trace.on ? g_trace.obj3d : nullptr; }
+const void* grip_trace_thing() { return g_trace.on ? g_trace.object : nullptr; }
+const void* prehold_obj3d() { return g_prehold.object && g_prehold.draw_only && g_prehold.has_draw ? g_prehold.obj3d : nullptr; }
+int prehold_kind() { return g_prehold.object ? g_prehold.kind : 0; }
+const void* prehold_thing() { return g_prehold.object; }
+bool grab_ease(const void* obj3d, float* matrix) { return grab_ease_apply(obj3d, matrix); }
+void grip_trace_drawn(const void* obj3d, const float* matrix) {
+    if (g_trace.on && obj3d && obj3d == g_trace.obj3d) trace_drawn(matrix);
 }
 
 bool in_flight(const void* obj3d, float* matrix) {
