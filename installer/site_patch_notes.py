@@ -38,7 +38,8 @@ with urllib.request.urlopen(req) as r:
         if not rel.get('draft') and v not in dates: dates[v] = (rel.get('published_at') or '')[:10]
 
 def key(v): return tuple(int(x) for x in re.findall(r'\d+', v))
-versions = sorted((f[:-3] for f in os.listdir(os.path.join(HERE, 'notes')) if f.endswith('.md')), key=key, reverse=True)
+# Full releases only: a beta's notes (0.4.2-frametest.1.md) are for the players on its branch, in the launcher.
+versions = sorted((f[:-3] for f in os.listdir(os.path.join(HERE, 'notes')) if f.endswith('.md') and '-' not in f), key=key, reverse=True)
 versions = [v for v in versions if v in dates]  # only released ones (or given a date)
 
 def inline(t):

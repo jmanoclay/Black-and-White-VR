@@ -1,6 +1,6 @@
 # Creates or updates a GitHub release and uploads its assets, with git's stored github.com sign-in.
 #   python -I publish_release.py <owner/repo> <tag> <title> <notes.md> <asset>... [--remove <asset name>]...
-#                                [--no-discord] [--discord-preview]
+#                                [--no-discord] [--discord-preview] [--prerelease]
 # If the release exists, its title and notes are replaced, an asset of the same name is replaced,
 # and --remove deletes an old asset. Publishing the installer (JakeypooBWVRModInstaller.exe and
 # installer.json) to a release takes it off every other release: one installer, the newest.
@@ -8,6 +8,11 @@
 # notes and the download link), through the webhook URL in a private file outside the repo:
 # %USERPROFILE%\.bwvr\discord_webhook.txt (or the file named by BWVR_DISCORD_WEBHOOK_FILE). No file,
 # or --no-discord: no post. --discord-preview prints the card and stops, touching nothing.
+# --prerelease: a beta. GitHub marks it a pre-release, so installers list it as "(beta)" under More >
+# Install another version, and count it as the latest only with "Show beta versions" on; GitHub's
+# "latest" (the website's download link) stays on the last full release. A beta is never announced on
+# Discord, and it can't carry the installer: installers take the newest installer from any release, so
+# it would reach every player, and it would be taken off the full release the website links to.
 import json, os, re, subprocess, sys, urllib.request, urllib.error
 
 args = sys.argv[1:]
@@ -15,9 +20,14 @@ remove = [args[i + 1] for i, a in enumerate(args) if a == '--remove']
 args = [a for i, a in enumerate(args) if a != '--remove' and (i == 0 or args[i - 1] != '--remove')]
 no_discord = '--no-discord' in args
 preview = '--discord-preview' in args
-args = [a for a in args if a not in ('--no-discord', '--discord-preview')]
+prerelease = '--prerelease' in args
+args = [a for a in args if a not in ('--no-discord', '--discord-preview', '--prerelease')]
 repo, tag, title, notes_file = args[:4]
 assets = args[4:]
+if prerelease and any(os.path.basename(a) in ('JakeypooBWVRModInstaller.exe', 'installer.json') or
+                      (os.path.basename(a).startswith('BWVR-Setup-') and a.endswith('.exe')) for a in assets):
+    sys.exit('--prerelease: a beta can\'t carry the installer (it would reach every player, and leave the '
+             'full release without one); publish it without JakeypooBWVRModInstaller.exe and installer.json')
 
 GOLD = (212 << 16) | (175 << 8) | 92  # the installer's gold
 INSTALLER_URL = 'https://github.com/%s/releases/latest/download/JakeypooBWVRModInstaller.exe' % repo
@@ -98,11 +108,13 @@ rel = call('GET', api + '/releases/tags/' + tag, ok404=True)
 created = rel is None
 if rel is None:
     rel = call('POST', api + '/releases', json.dumps({'tag_name': tag, 'target_commitish': 'main', 'name': title,
-                                                      'body': body, 'draft': False, 'prerelease': False}).encode())
-    print('created', rel['html_url'])
+                                                      'body': body, 'draft': False, 'prerelease': prerelease}).encode())
+    print('created', rel['html_url'], '(a pre-release: a beta)' if prerelease else '')
 else:
     old_assets = rel.get('assets', [])
-    rel = call('PATCH', api + '/releases/%d' % rel['id'], json.dumps({'name': title, 'body': body}).encode())
+    patch = {'name': title, 'body': body}
+    if prerelease: patch['prerelease'] = True  # (without the flag, an existing release keeps what it is)
+    rel = call('PATCH', api + '/releases/%d' % rel['id'], json.dumps(patch).encode())
     rel['assets'] = old_assets
     print('updated', rel['html_url'])
 names = [os.path.basename(a) for a in assets]
@@ -129,5 +141,6 @@ if any(n in INSTALLER for n in names):
                 call('DELETE', api + '/releases/assets/%d' % a['id'])
                 print('removed', a['name'], 'from', other['tag_name'])
 
-# Announce a new release once (not when an existing one is updated, e.g. a fixed installer).
-if created and not no_discord: post_discord(discord_card(body, rel['html_url']))
+# Announce a new release once (not when an existing one is updated, e.g. a fixed installer, nor a beta).
+if created and prerelease: print('discord: a beta, no post')
+elif created and not no_discord: post_discord(discord_card(body, rel['html_url']))

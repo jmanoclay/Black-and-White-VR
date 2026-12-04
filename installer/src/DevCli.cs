@@ -76,6 +76,21 @@ namespace BwVrSetup
                     foreach (var r in Releases.Fetch(a.Length > 1 ? a[1] : Settings.Current.EffectiveFeed))
                         Console.WriteLine(r.Version + (r.Prerelease ? " (beta)" : "") + "  " + r.Date + "  " + r.ZipUrl + "  sha256=" + r.ZipSha256 + "  setup=" + r.SetupVersion);
                     return 0;
+                case "vercmp": // vercmp <a> <b>: -1, 0 or 1
+                    Console.WriteLine(Ver.Compare(a[1], a[2])); return 0;
+                case "channel": // channel <feed> <installed version or -> <beta branch or ->: what the Mod row shows and offers
+                {
+                    var list = Releases.Fetch(a[1]);
+                    string betas = a[3] == "-" ? null : a[3]; bool back;
+                    Console.WriteLine("branches " + string.Join(", ", Channel.Branches(list)));
+                    string inst = a[2] == "-" ? null : a[2];
+                    foreach (var r in list) if (r.ZipUrl != null && Channel.Shown(list, r, betas)) Console.WriteLine("listed  " + r.Version + (r.Prerelease ? " (" + Channel.Label(Ver.Branch(r.Version)) + ")" : ""));
+                    var latest = Channel.Latest(list, betas);
+                    Console.WriteLine("latest  " + (latest == null ? "-" : latest.Version));
+                    var offer = Channel.Offer(list, inst, betas, out back);
+                    Console.WriteLine("offer   " + (offer == null ? "-" : (back ? "switch to " : "update to ") + offer.Version));
+                    return 0;
+                }
                 case "install": // install <game dir> <zip | version from the feed>
                 {
                     string zip = a[2];
@@ -97,8 +112,10 @@ namespace BwVrSetup
                 case "repair": Mod.Repair(a[1], Console.WriteLine); return 0;
                 case "uninstall": Mod.Uninstall(a[1], a.Length > 2 && a[2] == "all", Console.WriteLine); return 0;
                 case "screenshot": // screenshot <png> [game dir]: the window as it opens, for checking the layout
-                {
+                {                  // (BWVR_BETA_BRANCH=<branch> shows it as if on that beta branch; not saved)
                     System.Windows.Forms.Application.EnableVisualStyles();
+                    string sb = Environment.GetEnvironmentVariable("BWVR_BETA_BRANCH");
+                    if (!string.IsNullOrEmpty(sb)) Settings.Current.BetaBranch = sb;
                     if (a.Length > 2) Settings.GameDirOverride = a[2];
                     var f = new MainForm();
                     if (a.Length > 2) Settings.GameDirOverride = a[2];

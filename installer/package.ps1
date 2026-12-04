@@ -81,7 +81,14 @@ $notesText = ""
 if ($Notes) { $notesText = [IO.File]::ReadAllText((Resolve-Path $Notes)) }
 $feed = Join-Path $Out "releases.json"
 $list = @()
-if (Test-Path $feed) { $list = @([IO.File]::ReadAllText($feed) | ConvertFrom-Json) | Where-Object { $_.version -ne $Version } }
+# ForEach-Object { $_ } unrolls the array: Windows PowerShell 5.1's ConvertFrom-Json passes it on as one item,
+# so without it the filter saw the whole list and each repackaged version was added again. One entry per
+# version (the first, the newest packaged), which also clears duplicates left by that.
+if (Test-Path $feed) {
+    $seen = @{ $Version = $true }
+    $list = @(ConvertFrom-Json ([IO.File]::ReadAllText($feed)) | ForEach-Object { $_ } |
+        Where-Object { if ($seen.ContainsKey($_.version)) { $false } else { $seen[$_.version] = $true; $true } })
+}
 $entry = [pscustomobject][ordered]@{
     version = $Version; title = "Black & White VR $Version"; date = $info.date; notes = $notesText
     prerelease = [bool]$Prerelease; zip = $zipName; sha256 = $sha; size = (Get-Item $zip).Length

@@ -167,20 +167,47 @@ namespace BwVrSetup
 
     public static class Ver
     {
-        // "0.3.1", "v0.3.1-beta" -> comparable; unknown parts count as 0.
+        // "0.3.1", "v0.3.1-beta.2" -> ordered as semver orders them: 0.4.2-beta.1 < 0.4.2-beta.2 < 0.4.2.
+        // Unknown number parts count as 0; anything after a '+' or a space is ignored.
         public static int Compare(string a, string b)
         {
-            int[] x = Parts(a), y = Parts(b);
+            string pa, pb;
+            int[] x = Parts(a, out pa), y = Parts(b, out pb);
             for (int i = 0; i < 4; i++) if (x[i] != y[i]) return x[i].CompareTo(y[i]);
-            return 0;
+            if (pa == pb) return 0;
+            if (pa == null) return 1;   // a full release is above its own betas
+            if (pb == null) return -1;
+            string[] ia = pa.Split('.'), ib = pb.Split('.');
+            for (int i = 0; i < ia.Length && i < ib.Length; i++)
+            {
+                long na, nb;
+                bool da = long.TryParse(ia[i], out na), db = long.TryParse(ib[i], out nb);
+                int c = da && db ? na.CompareTo(nb) : da ? -1 : db ? 1 : string.CompareOrdinal(ia[i], ib[i]);
+                if (c != 0) return Math.Sign(c);
+            }
+            return ia.Length.CompareTo(ib.Length);
         }
-        static int[] Parts(string v)
+        // A beta's version: it has a part after a dash (0.4.2-beta.1).
+        public static bool IsBeta(string v) { return Branch(v) != null; }
+        // A beta's branch: the first word after the dash (0.4.2-beta.1: "beta"; 0.4.1-frametest.1: "frametest").
+        public static string Branch(string v)
+        {
+            string pre; Parts(v, out pre);
+            if (pre == null) return null;
+            string b = pre.Split('.')[0];
+            long n;
+            return b.Length == 0 || long.TryParse(b, out n) ? "beta" : b;
+        }
+        static int[] Parts(string v, out string pre)
         {
             var r = new int[4];
+            pre = null;
             if (string.IsNullOrEmpty(v)) return r;
-            v = v.TrimStart('v', 'V');
-            int dash = v.IndexOfAny(new[] { '-', '+', ' ' });
-            if (dash >= 0) v = v.Substring(0, dash);
+            v = v.Trim().TrimStart('v', 'V');
+            int end = v.IndexOfAny(new[] { '+', ' ' });
+            if (end >= 0) v = v.Substring(0, end);
+            int dash = v.IndexOf('-');
+            if (dash >= 0) { pre = v.Substring(dash + 1).ToLowerInvariant(); v = v.Substring(0, dash); if (pre.Length == 0) pre = null; }
             var p = v.Split('.');
             for (int i = 0; i < p.Length && i < 4; i++) int.TryParse(p[i], out r[i]);
             return r;

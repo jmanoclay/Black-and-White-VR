@@ -12,7 +12,8 @@ namespace BwVrSetup
 
         public string GameDir;
         public string Feed;
-        public bool ShowBetas;
+        public string BetaBranch;        // the beta branch the player gets (Channel), or null: full releases only
+        public bool ShowBetas;           // (installer 1.0.20's "Show beta versions"; no longer used)
         public bool CountLaunches;       // the player said yes to counting launches (LaunchCount)
         public bool AskedCountLaunches;  // asked once, on the first Launch in VR
         public string LaunchId;          // the random id sent with each counted launch

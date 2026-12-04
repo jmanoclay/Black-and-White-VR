@@ -159,4 +159,60 @@ namespace BwVrSetup
             return target;
         }
     }
+    // Beta branches. A beta is a pre-release named after the release it leads to and its branch
+    // (0.4.2-beta.1: the "beta" branch; 0.4.1-frametest.1: "frametest"). A player on a branch
+    // (Settings.BetaBranch) sees the full releases and the branch's newest build, and is offered each
+    // newer build as an update, then the full release; others see only full releases.
+    public static class Channel
+    {
+        static bool Same(string a, string b) { return string.Equals(a ?? "", b ?? "", StringComparison.OrdinalIgnoreCase); }
+
+        // The list is sorted newest first (Releases.Fetch).
+        public static Release Newest(List<Release> list, string branch)
+        {
+            if (list != null && !string.IsNullOrEmpty(branch))
+                foreach (var r in list) if (r.Prerelease && r.ZipUrl != null && Same(Ver.Branch(r.Version), branch)) return r;
+            return null;
+        }
+
+        // The branches with a build, the one with the newest build first.
+        public static List<string> Branches(List<Release> list)
+        {
+            var b = new List<string>();
+            if (list != null)
+                foreach (var r in list)
+                {
+                    string n = Ver.Branch(r.Version);
+                    if (r.Prerelease && r.ZipUrl != null && n != null && !b.Exists(x => Same(x, n))) b.Add(n);
+                }
+            return b;
+        }
+
+        public static bool Shown(List<Release> list, Release r, string branch) { return !r.Prerelease || r == Newest(list, branch); }
+
+        // The highest version the player can get.
+        public static Release Latest(List<Release> list, string branch)
+        {
+            if (list != null) foreach (var r in list) if (r.ZipUrl != null && Shown(list, r, branch)) return r;
+            return null;
+        }
+
+        // What to offer a player with this version installed: a higher version ("update"); or, to a player
+        // with a beta from another branch than the one chosen (or none now), the latest they can get ("back").
+        public static Release Offer(List<Release> list, string installed, string branch, out bool back)
+        {
+            back = false;
+            var latest = Latest(list, branch);
+            if (latest == null || installed == null) return null;
+            int c = Ver.Compare(latest.Version, installed);
+            if (c > 0 && !(Ver.IsBeta(installed) && !Same(Ver.Branch(installed), branch))) return latest;
+            if (c != 0 && Ver.IsBeta(installed) && !Same(Ver.Branch(installed), branch)) { back = true; return latest; }
+            return null;
+        }
+
+        // How the launcher names a branch: "the frametest beta branch", or "full releases".
+        public static string Describe(string branch) { return string.IsNullOrEmpty(branch) ? "full releases" : "the " + Label(branch) + " branch"; }
+        // "frametest beta", or just "beta" for the beta branch.
+        public static string Label(string branch) { return Same(branch, "beta") ? "beta" : branch + " beta"; }
+    }
 }

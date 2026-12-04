@@ -16,7 +16,7 @@ namespace BwVrSetup
         readonly StatusRow rowGame = new StatusRow("Black & White");
         readonly StatusRow rowPatch = new StatusRow("Game patches");
         readonly StatusRow rowVr = new StatusRow("SteamVR");
-        readonly StatusRow rowMod = new StatusRow("Black & White VR mod");
+        readonly StatusRow rowMod = new StatusRow("Black & White VR mod") { Height = 98 }; // a line taller, for the beta branch
         readonly RichTextBox notes = new RichTextBox();
         readonly RichTextBox controls = new RichTextBox();
         readonly RichTextBox features = new PictureTextBox(); // can show the built-in pictures
@@ -277,7 +277,8 @@ namespace BwVrSetup
                     try
                     {
                         releases = Releases.Fetch(Settings.Current.EffectiveFeed); feedError = null;
-                        Log.Write(releases.Count == 0 ? "no releases published yet" : releases.Count + " release(s), newest " + releases[0].Version);
+                        Log.Write((releases.Count == 0 ? "no releases published yet" : releases.Count + " release(s), newest " + releases[0].Version) +
+                                  "; beta branch: " + (Settings.Current.BetaBranch ?? "none (full releases only)"));
                     }
                     catch (Exception e) { releases = null; feedError = e.Message; Log.Write("couldn't read releases from " + Settings.Current.EffectiveFeed + ": " + e.Message); }
                     UI(() => { ShowRows(); SetStatus(feedError == null ? ReadyText() : "Couldn't check for mod updates. " + ReadyText()); });
@@ -289,9 +290,7 @@ namespace BwVrSetup
         {
             get
             {
-                if (releases == null) return null;
-                foreach (var r in releases) if (!r.Prerelease || Settings.Current.ShowBetas) if (r.ZipUrl != null) return r;
-                return null;
+                return Channel.Latest(releases, Settings.Current.BetaBranch);
             }
         }
 
@@ -345,17 +344,25 @@ namespace BwVrSetup
             openModMenu = () => ShowModMenu(menu, rec);
             bool gameOk = game.Ready && !NeedsAdmin();
             Control main = null;
+            string branch = Settings.Current.BetaBranch;
+            // The beta branch the player is on, on a line of its own (the row is a line taller for it).
+            string branchLine = "\nBeta branch: " + (string.IsNullOrEmpty(branch) ? "none, full releases only." : branch + ".");
             if (ms == ModState.Installed)
             {
-                bool newer = latest != null && Ver.Compare(latest.Version, rec.version) > 0;
-                rowMod.Set(newer ? Mark.Warn : Mark.Good, "Installed: " + rec.version + ". " + (newer ? "Update " + latest.Version + " available." : latest != null ? "Up to date." : online));
-                if (newer && gameOk) main = Btn("Update to " + latest.Version, true, () => InstallRelease(latest));
+                bool back;
+                var offer = Channel.Offer(releases, rec.version, Settings.Current.BetaBranch, out back);
+                // An installed beta from another branch than the chosen one says which.
+                string ib = Ver.Branch(rec.version);
+                string mine = "Installed: " + rec.version + (ib != null && !string.Equals(ib, branch, StringComparison.OrdinalIgnoreCase) ? " (" + Channel.Label(ib) + "). " : ". ");
+                if (back) rowMod.Set(Mark.Good, mine + "Latest: " + offer.Version + "." + branchLine);
+                else rowMod.Set(offer != null ? Mark.Warn : Mark.Good, mine + (offer != null ? "Update " + offer.Version + " available." : latest != null ? "Up to date." : online) + branchLine);
+                if (offer != null && gameOk) main = Btn((back ? "Switch to " : "Update to ") + offer.Version, true, () => InstallRelease(offer));
             }
             else
             {
                 string what = ms == ModState.DevBuild ? "A developer build is in place (not installed by this installer). " :
                               ms == ModState.OtherDdraw ? "Another ddraw.dll is in the game folder; it will be kept and put back on uninstall. " : "Not installed. ";
-                rowMod.Set(ms == ModState.DevBuild ? Mark.Warn : Mark.None, what + online);
+                rowMod.Set(ms == ModState.DevBuild ? Mark.Warn : Mark.None, what + online + branchLine);
                 if (latest != null && gameOk) main = Btn("Install " + latest.Version, true, () => InstallRelease(latest));
             }
             if (!game.Ready && game.Version != GameVersion.Missing) rowMod.Set(Mark.None, "Install the game patches first. " + online);
@@ -366,13 +373,13 @@ namespace BwVrSetup
             var notesKey = new System.Text.StringBuilder(feedError ?? "").Append('|').Append(rec != null ? rec.version : "").Append('|');
             if (releases == null) notesKey.Append("loading");
             else foreach (var r in releases)
-                if (!r.Prerelease || Settings.Current.ShowBetas) notesKey.Append(r.Version).Append(r.Title).Append(r.Date).Append(r.Notes).Append('|');
+                if (Channel.Shown(releases, r, Settings.Current.BetaBranch)) notesKey.Append(r.Version).Append(r.Title).Append(r.Date).Append(r.Notes).Append('|');
             Notes.Fill(notes, notesKey.ToString(), () =>
             {
                 if (releases != null && releases.Count > 0)
                 {
                     foreach (var r in releases)
-                        if (!r.Prerelease || Settings.Current.ShowBetas)
+                        if (Channel.Shown(releases, r, Settings.Current.BetaBranch))
                             Notes.Render(notes, r.Version, r.Title, r.Date, Notes.WithoutKnownIssues(r.Notes),
                                          rec != null && rec.version == r.Version);
                 }
@@ -386,7 +393,7 @@ namespace BwVrSetup
             Release newest = null;
             if (releases != null)
                 foreach (var r in releases)
-                    if (!r.Prerelease || Settings.Current.ShowBetas) { newest = r; break; }
+                    if (Channel.Shown(releases, r, Settings.Current.BetaBranch)) { newest = r; break; }
             string issuesKey = newest != null ? newest.Version + "|" + newest.Notes : (feedError ?? "") + "|" + (releases != null ? "none" : "loading");
             Notes.Fill(issues, issuesKey, () =>
             {
@@ -617,6 +624,20 @@ namespace BwVrSetup
             }
         }
 
+        void ChooseBranch(string b)
+        {
+            if (b != null && AskForm.Show(this, "Beta branch: " + b,
+                    "Betas are test builds of the next release, for trying out new things early. They may have more " +
+                    "bugs than full releases.\n\nOn " + Channel.Describe(b) + " you'll be offered each of its new builds as " +
+                    "an update, then the full release when it's out. You can change branch, or go back to full " +
+                    "releases, at any time from More > Beta branch.",
+                    "Yes, switch", "No thanks") != "Yes, switch") return;
+            Settings.Current.BetaBranch = b; Settings.Current.Save();
+            Log.Write("beta branch: " + (b ?? "none (full releases only)"));
+            ShowRows();
+            SetStatus(b == null ? "You'll get full releases only." : "You'll be offered builds from " + Channel.Describe(b) + " as updates.");
+        }
+
         void ShowModMenu(Control at, InstallRecord rec)
         {
             var m = new ContextMenuStrip { BackColor = Theme.Panel, ForeColor = Theme.Text, ShowImageMargin = false, Font = Theme.Body, Renderer = new ToolStripProfessionalRenderer(new DarkColors()) };
@@ -629,8 +650,8 @@ namespace BwVrSetup
                 foreach (var r in releases)
                 {
                     var rr = r;
-                    if (rr.ZipUrl == null) continue;
-                    var it = new ToolStripMenuItem(rr.Version + (rr.Prerelease ? " (beta)" : "") + (rec != null && rec.version == rr.Version ? "  · installed" : "")) { ForeColor = Theme.Text, BackColor = Theme.Panel };
+                    if (rr.ZipUrl == null || !Channel.Shown(releases, rr, Settings.Current.BetaBranch)) continue;
+                    var it = new ToolStripMenuItem(rr.Version + (rr.Prerelease ? " (" + Channel.Label(Ver.Branch(rr.Version)) + ")" : "") + (rec != null && rec.version == rr.Version ? "  · installed" : "")) { ForeColor = Theme.Text, BackColor = Theme.Panel };
                     it.Click += (s, e) => InstallRelease(rr);
                     pick.DropDownItems.Add(it);
                 }
@@ -648,8 +669,22 @@ namespace BwVrSetup
                 SetStatus(on ? "Your launches will be counted. Thank you!" : "Your launches won't be counted any more.");
             };
             m.Items.Add(count);
-            var beta = new ToolStripMenuItem(Settings.Current.ShowBetas ? "Hide beta versions" : "Show beta versions") { ForeColor = Theme.Text };
-            beta.Click += (s, e) => { Settings.Current.ShowBetas = !Settings.Current.ShowBetas; Settings.Current.Save(); ShowRows(); };
+            // Beta branches: full releases, each branch with a build, and the player's own branch even without one.
+            string current = Settings.Current.BetaBranch;
+            var branches = Channel.Branches(releases);
+            if (!string.IsNullOrEmpty(current) && !branches.Exists(x => string.Equals(x, current, StringComparison.OrdinalIgnoreCase))) branches.Add(current);
+            var beta = new ToolStripMenuItem("Beta branch: " + (string.IsNullOrEmpty(current) ? "none" : current)) { ForeColor = Theme.Text };
+            var choices = new List<string> { null }; choices.AddRange(branches);
+            foreach (var b in choices)
+            {
+                string bb = b;
+                bool on = string.Equals(bb ?? "", current ?? "", StringComparison.OrdinalIgnoreCase);
+                var nb = Channel.Newest(releases, bb);
+                string text = bb == null ? "None: full releases only" : bb + (nb != null ? " (newest: " + nb.Version + ")" : " (no builds now)");
+                var it = new ToolStripMenuItem(text + (on ? "  · chosen" : "")) { ForeColor = Theme.Text, BackColor = Theme.Panel, Enabled = !on };
+                it.Click += (s, e) => ChooseBranch(bb);
+                beta.DropDownItems.Add(it);
+            }
             m.Items.Add(beta);
             Add(m, "Check for updates", true, () => Reload(true));
             m.Items.Add(new ToolStripSeparator());

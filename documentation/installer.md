@@ -16,7 +16,7 @@ Source: `installer/`. Build: `installer\build.ps1` → `installer\bin\JakeypooBW
    - **Game patches**: what the game is now and what it needs; **Install patches** does it.
    - **SteamVR**: installed / running.
    - **Black & White VR mod**: the installed version, the latest, **Install** / **Update**;
-     **More** has Repair, Uninstall, Install from a file, other versions, betas, Check for updates.
+     **More** has Repair, Uninstall, Install from a file, other versions, Beta branch, Check for updates.
 3. **Launch in VR** starts SteamVR (if it isn't running) and the game. From mod 0.2.1 the mod
    goes into VR by itself on the game's first 3D frame (`[stereo] enabled=1`, `[vr] backend=openvr`
    are its defaults), so starting runblack.exe directly is VR too. With settings that still have
@@ -140,7 +140,7 @@ Black & White isn't sold digitally; players have the 2001 CD (v1.00, with SafeDi
     `src\SelfUpdate.cs`; test with `--cli self-update <feed> <marker>` and a local feed.
 - **A local feed** for testing: `folder:<path>` (a folder with `releases.json` and the zips) via
   the `BWVR_FEED` environment variable (or `Feed` in `%LOCALAPPDATA%\BWVR\settings.json`).
-- **Making a release** (0.4.1 was made this way on 2026-11-28 from main at 5ca26cf, with installer 1.0.20; 0.4.0 on 2026-11-27 from d490b71, with installer 1.0.19, and installer 1.0.20 added to it the same day; 0.3.1 on 2026-11-13 from 1b6d59a, 0.3.0 on 2026-11-08 from c7fbcb9, 0.2.4 on 2026-11-04 from e7f145f, 0.2.3 on 2026-11-02 from d745572, 0.2.2 from 3d1d804, 0.2.1 from 615e625, 0.2.0 from 1e7a44a; 0.1.0 on 2026-11-01 from fbaecad, before
+- **Making a release** (0.4.1 was made this way on 2026-11-28 from main at 5ca26cf, with installer 1.0.20, and installer 1.0.21 (beta branches) added to it on 2026-12-04; 0.4.0 on 2026-11-27 from d490b71, with installer 1.0.19, and installer 1.0.20 added to it the same day; 0.3.1 on 2026-11-13 from 1b6d59a, 0.3.0 on 2026-11-08 from c7fbcb9, 0.2.4 on 2026-11-04 from e7f145f, 0.2.3 on 2026-11-02 from d745572, 0.2.2 from 3d1d804, 0.2.1 from 615e625, 0.2.0 from 1e7a44a; 0.1.0 on 2026-11-01 from fbaecad, before
   player builds existed: it still has the developer features):
   1. Build from a committed state, not a working copy with other sessions' edits: e.g.
      `git worktree add --detach ..\BW_VR_Mod_release <commit>`, then **`tools\build.ps1 -Player`**
@@ -172,6 +172,32 @@ Black & White isn't sold digitally; players have the 2001 CD (v1.00, with SafeDi
      latest release with `JakeypooBWVRModInstaller.exe` and `installer.json`: same-named assets are
      replaced, and installers offer the update. A new release published with the installer takes
      it over from the previous one (step 5 does that by itself).
+  7. **A beta** (a test build for some players; first: 0.4.1-frametest.1, Steam Frame bindings, 2026-12-03):
+     `package.ps1 -Version <x.y.z-name.n> -Prerelease` without `-WithSetup`, notes in
+     `installer\notes\<version>.md` (with the known issues: they show on the Known issues tab of anyone
+     on its branch), then step 5 with `--prerelease` and only the zip and its `.sha256`.
+     - **What `--prerelease` does:** GitHub marks the release a pre-release, so GitHub's "latest" (the
+       website's download link) stays on the last full release. No Discord card. The script refuses
+       installer assets on a beta: installers take the newest installer from any release, betas
+       included, so it would reach every player and leave the full release without one.
+     - **Beta branches** (installer 1.0.21 on; `Channel` in `Releases.cs`): a beta's branch is the
+       first word after the dash (0.4.2-beta.1: "beta"; 0.4.2-frametest.1: "frametest"). More > **Beta
+       branch** lists "None: full releases only" and each branch with a build (with its newest), and
+       picking a branch asks first (`BetaBranch` in settings.json; null is none). On a branch a player
+       sees the full releases and that branch's newest build, in Install another version and the Patch
+       notes and Known issues tabs, and is offered each newer build as an Update, then the full
+       release. Others see only full releases. A player whose installed beta is from another branch
+       than the chosen one (or who chose none) is offered "Switch to" the latest they can get. The
+       mod row says "Beta branch: …" on a line of its own, and the log says it on each check.
+     - **Naming:** name a beta after the release it leads to and its branch, numbered:
+       0.4.2-beta.1, 0.4.2-beta.2; a test branch for some players gets its own word
+       (0.4.2-frametest.1). `Ver.Compare` orders them as semver does (0.4.2-beta.1 < 0.4.2-beta.2 <
+       0.4.2), so each is an update to the one before, and 0.4.2 to all of them. Never one rolling
+       "beta" release: the version comes from the tag, so the launcher couldn't tell its builds apart.
+       0.4.1-frametest.1 was named before this and counts as older than 0.4.1, which is offered to it.
+     - **Checking it:** `--cli channel <feed> <installed version or -> <branch or ->` prints the
+       branches, what is listed, the latest and the offer; `--cli vercmp <a> <b>` compares two
+       versions; `BWVR_BETA_BRANCH=<branch>` with `--cli screenshot` shows the window on a branch.
 - **The package**: `bwvr-mod.json` (name, version, date); `files\` (copied in, replacing:
   `ddraw.dll`, `openvr_api.dll`, `bwvr\input\*`, `bwvr\dxwrapper\*`, `bwvr\licenses\*`);
   `defaults\` (copied only when missing: `bwvr\bwvr.ini` from `config\bwvr.ini`). No
@@ -197,7 +223,7 @@ launch. `BWVR_STATS_URL` points it elsewhere for tests.
 The counter is a Cloudflare Worker on the owner's account (`installer/stats/worker.js`, pasted into the dashboard; a D1
 database bound as `DB`, a secret `STATS_KEY`), at https://bwvr-stats.jacobclayman.workers.dev. It keeps one row per id,
 version and day with a capped count, and no IP address. Its numbers: `python -I installer\stats\stats_report.py` (reads
-`%USERPROFILE%\.bwvr\stats_url.txt` and `stats_key.txt`, private, outside the repo). Test pings: `--cli count-ping <url>
+`%USERPROFILE%\.bwvr\stats_url.txt` and `stats_key.txt`, private, outside the repo). It leaves out this computer's launcher id (read from `%LOCALAPPDATA%\BWVR\settings.json`) and the test id, sent as the `X-Exclude` header (Worker updated 2026-12-02); `--all` counts everyone. Test pings: `--cli count-ping <url>
 <version>` uses the all-zeros id unless `BWVR_STATS_ID` is set; the 2026-11-14 tests left that id in the database.
 `--cli count-ask <png>` draws the question; `BWVR_SHOT_MENU=1` with `--cli screenshot` captures the mod's More menu open.
 
