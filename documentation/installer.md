@@ -167,6 +167,16 @@ Black & White isn't sold digitally; players have the 2001 CD (v1.00, with SafeDi
      outside the repo, in `%USERPROFILE%\.bwvr\discord_webhook.txt`; without that file there is no
      post. `--discord-preview` prints the card and stops; `--no-discord` publishes without it.
      Updating an existing release (e.g. a fixed installer) posts nothing.
+     **Then the website and the public copy, every full release (not betas)**, in the public repo's
+     checkout (`jmanoclay/Black-and-White-VR`; the site is its `docs/`, served by GitHub Pages):
+     - `python -I installer\site_patch_notes.py <public repo>\docs\patch-notes\index.html` (the patch notes page);
+     - the home page's line `<span class="tag">New in <version></span> …` in `docs/index.html`: a few
+       words, e.g. "Steam Frame support." (0.4.2);
+     - `docs/sitemap.xml`: the home and patch-notes pages' `lastmod`;
+     - the release's notes (and its betas') in `installer/notes/`, `documentation/installer.md`, and the
+       mod's source changes since the last release (`git diff <last> <this> -- src config` applied
+       there: nothing that names private notes or personal details);
+     - one commit, pushed; then check both pages show the version (Pages takes about a minute).
   6. **A fixed installer alone**: bump `AssemblyVersion`, build, write `installer\out\installer.json`
      (or run `package.ps1 -WithSetup` for the latest version again), and run the same script on the
      latest release with `JakeypooBWVRModInstaller.exe` and `installer.json`: same-named assets are
