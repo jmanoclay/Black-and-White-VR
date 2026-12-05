@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <vector>
 
 #include "core/log.h"
@@ -141,7 +142,8 @@ void init_input() {
         BWLOG("openvr: SetActionManifestPath(%s) failed: %d", path, int(e));
         return;
     }
-    in->GetActionSetHandle("/actions/god", &g_set);
+    e = in->GetActionSetHandle("/actions/god", &g_set);
+    if (e != ::vr::VRInputError_None) BWLOG("openvr: GetActionSetHandle(/actions/god) failed: %d", int(e));
     in->GetActionHandle("/actions/god/in/aim", &g_aim);
     in->GetActionHandle("/actions/god/in/grip_pose", &g_grip_pose);
     in->GetActionHandle("/actions/god/in/trigger", &g_trigger);
@@ -160,6 +162,161 @@ void init_input() {
     in->GetInputSourceHandle("/user/hand/right", &g_hand_src[1]);
     g_input = true;
     BWLOG("openvr: input manifest loaded (%s)", path);
+}
+
+// What SteamVR gives the game, for the log: each hand's input coming on and going off, with the
+// controller it comes from (its type says which binding is in use: "oculus_touch" on another
+// controller means SteamVR's stand-in for a type the mod has no binding for), and once, if
+// controllers are connected but none has given any input 10 s after the first read (no binding, or
+// the controllers handed to Steam Input as a gamepad; a Steam Frame player had no input at all,
+// 2026-12-03).
+struct InputDiag {
+    ULONGLONG t0 = 0, last_check = 0;
+    bool bound[2] = {}, ever[2] = {}, bound_ever = false;
+    int changes_logged = 0, update_errors_logged = 0;
+    bool silent_logged = false;
+} g_diag;
+
+std::string device_desc(::vr::TrackedDeviceIndex_t d) {
+    char type[64] = {}, model[96] = {};
+    ::vr::ETrackedPropertyError pe = ::vr::TrackedProp_Success;
+    g_sys->GetStringTrackedDeviceProperty(d, ::vr::Prop_ControllerType_String, type, sizeof(type), &pe);
+    g_sys->GetStringTrackedDeviceProperty(d, ::vr::Prop_ModelNumber_String, model, sizeof(model), &pe);
+    const ::vr::ETrackedControllerRole role = g_sys->GetControllerRoleForTrackedDeviceIndex(d);
+    // (Prop_SupportsVRGamepadMode_Bool, 2117: "Reserved" in this SDK's header; SteamVR's dashboard
+    // reads it to offer "Use Gamepad Inputs" for a game.)
+    const bool gamepad = g_sys->GetBoolTrackedDeviceProperty(d, ::vr::ETrackedDeviceProperty(2117), &pe) &&
+                         pe == ::vr::TrackedProp_Success;
+    char buf[256];
+    snprintf(buf, sizeof(buf), "device %u, %s, type %s, model \"%s\"%s", unsigned(d),
+             role == ::vr::TrackedControllerRole_LeftHand    ? "left hand"
+             : role == ::vr::TrackedControllerRole_RightHand ? "right hand"
+                                                             : "no hand",
+             type[0] ? type : "(none)", model, gamepad ? ", can be a gamepad" : "");
+    return buf;
+}
+
+std::string origin_desc(::vr::VRInputValueHandle_t origin) {
+    ::vr::InputOriginInfo_t info{};
+    if (origin == ::vr::k_ulInvalidInputValueHandle ||
+        ::vr::VRInput()->GetOriginTrackedDeviceInfo(origin, &info, sizeof(info)) != ::vr::VRInputError_None)
+        return "device unknown";
+    return device_desc(info.trackedDeviceIndex);
+}
+
+void input_diag(const bool aim[2], const ::vr::VRInputValueHandle_t origin[2], const bool trigger[2],
+                const Controller out[2]) {
+    const ULONGLONG now = GetTickCount64();
+    if (!g_diag.t0) g_diag.t0 = now;
+    for (int h = 0; h < 2; ++h) {
+        if (aim[h] != g_diag.bound[h] && g_diag.changes_logged < 20) {
+            ++g_diag.changes_logged;
+            if (aim[h])
+                BWLOG("openvr: %s hand's input on (%s)", h ? "right" : "left", origin_desc(origin[h]).c_str());
+            else
+                BWLOG("openvr: %s hand's input off%s", h ? "right" : "left", trigger[h] ? " (its trigger still on)" : "");
+        }
+        g_diag.bound[h] = aim[h];
+        g_diag.bound_ever = g_diag.bound_ever || aim[h];
+        g_diag.ever[h] = g_diag.ever[h] || out[h].active;
+    }
+    if (g_diag.silent_logged || g_diag.ever[0] || g_diag.ever[1] || now - g_diag.t0 < 10000 || now - g_diag.last_check < 1000)
+        return;
+    g_diag.last_check = now;
+    std::string devices;
+    unsigned n = 0;
+    for (::vr::TrackedDeviceIndex_t d = 0; d < ::vr::k_unMaxTrackedDeviceCount; ++d) {
+        if (!g_sys->IsTrackedDeviceConnected(d) || g_sys->GetTrackedDeviceClass(d) != ::vr::TrackedDeviceClass_Controller)
+            continue;
+        ++n;
+        devices += " [" + device_desc(d) + "]";
+    }
+    if (!n) return;  // (none connected yet: nothing to say)
+    g_diag.silent_logged = true;
+    BWLOG("openvr: %u controller(s) connected, but %llu s after the first read SteamVR gives the game no hand input "
+          "(the aim pose on left %d right %d, the trigger on left %d right %d):%s",
+          n, (now - g_diag.t0) / 1000, int(aim[0]), int(aim[1]), int(trigger[0]), int(trigger[1]), devices.c_str());
+    BWLOG("openvr: look in SteamVR's Settings > Controllers > Manage Controller Bindings for this game: a binding "
+          "chosen, and \"Use Gamepad Inputs\" off");
+}
+
+// Who has the controllers. A Steam Frame player started the game from the headset's desktop view and
+// had no input at all until they left it (2026-12-04): SteamVR gives an app no input while something
+// of its own, its dashboard or that view, takes the controllers. Logged as it changes (IsInputAvailable,
+// and whether SteamVR's dashboard is up). Until the first input comes, with controllers connected,
+// a panel ahead of the head says why after 5 s; it goes for good once input has come.
+struct FocusDiag {
+    int input = -1, dashboard = -1, logged = 0;
+    ULONGLONG last_check = 0, input_since = 0;  // (input_since: when SteamVR last began to give the game input)
+    ::vr::VROverlayHandle_t hint = ::vr::k_ulOverlayHandleInvalid;
+    int hint_shown = -1;     // (-1 none; 0 "SteamVR has the controllers"; 1 "no input", see the bindings)
+    bool hint_done = false;  // (input has come, or there's no panel to be had)
+} g_focus;
+
+std::vector<uint8_t> panel_picture(int w, int h, const wchar_t* text, int font_px, bool two_lines);
+
+void show_hint(int which) {
+    ::vr::IVROverlay* ov = ::vr::VROverlay();
+    if (!ov || which == g_focus.hint_shown) return;
+    if (which < 0) {
+        if (g_focus.hint != ::vr::k_ulOverlayHandleInvalid) ov->HideOverlay(g_focus.hint);
+        g_focus.hint_shown = -1;
+        BWLOG("openvr: the controllers' panel gone");
+        return;
+    }
+    if (g_focus.hint == ::vr::k_ulOverlayHandleInvalid) {
+        if (ov->CreateOverlay("bwvr.controllers_hint", "Black & White: the controllers", &g_focus.hint) != ::vr::VROverlayError_None) {
+            g_focus.hint = ::vr::k_ulOverlayHandleInvalid;
+            g_focus.hint_done = true;
+            return;
+        }
+        ov->SetOverlayWidthInMeters(g_focus.hint, 0.9f);
+        ov->SetOverlaySortOrder(g_focus.hint, 11);
+        // (With the head, 1.5 m ahead and a little below the eyes: wherever the player looks.)
+        ::vr::HmdMatrix34_t t{};
+        t.m[0][0] = t.m[1][1] = t.m[2][2] = 1;
+        t.m[1][3] = -0.15f, t.m[2][3] = -1.5f;
+        ov->SetOverlayTransformTrackedDeviceRelative(g_focus.hint, ::vr::k_unTrackedDeviceIndex_Hmd, &t);
+    }
+    const int w = 1024, h = 256;
+    std::vector<uint8_t> pic = panel_picture(
+        w, h,
+        which == 0 ? L"SteamVR has the controllers.\nClose its menu or the desktop view to play."
+                   : L"No input from the controllers.\nIn SteamVR: Settings > Controllers > Manage Controller Bindings.",
+        h * 9 / 40, true);
+    ov->SetOverlayRaw(g_focus.hint, pic.data(), uint32_t(w), uint32_t(h), 4);
+    ov->ShowOverlay(g_focus.hint);
+    g_focus.hint_shown = which;
+    BWLOG("openvr: a panel ahead: %s", which == 0 ? "SteamVR has the controllers, close its menu or the desktop view to play"
+                                                  : "no input from the controllers, see Manage Controller Bindings");
+}
+
+void focus_tick() {
+    const int input = g_sys->IsInputAvailable() ? 1 : 0;
+    const int dashboard = ::vr::VROverlay() && ::vr::VROverlay()->IsDashboardVisible() ? 1 : 0;
+    if ((input != g_focus.input || dashboard != g_focus.dashboard) && g_focus.logged < 40) {
+        ++g_focus.logged;
+        BWLOG("openvr: SteamVR %s the controllers' input (its dashboard %s)", input ? "gives the game" : "keeps from the game",
+              dashboard ? "up" : "down");
+    }
+    const ULONGLONG now = GetTickCount64();
+    if (input && g_focus.input != 1) g_focus.input_since = now;
+    g_focus.input = input, g_focus.dashboard = dashboard;
+    if (g_focus.hint_done) return;
+    if (g_diag.bound_ever) {  // (input has come: the panel goes, for good)
+        show_hint(-1);
+        g_focus.hint_done = true;
+        return;
+    }
+    if (!g_diag.t0 || now - g_diag.t0 < 5000 || now - g_focus.last_check < 500) return;
+    g_focus.last_check = now;
+    unsigned n = 0;
+    for (::vr::TrackedDeviceIndex_t d = 0; d < ::vr::k_unMaxTrackedDeviceCount; ++d)
+        n += g_sys->IsTrackedDeviceConnected(d) && g_sys->GetTrackedDeviceClass(d) == ::vr::TrackedDeviceClass_Controller;
+    // (The "no input" words only once SteamVR has given input for 5 s and none has come: just after
+    // the player leaves the desktop view, the first poses take a moment.)
+    const bool none_given = input && now - g_focus.input_since >= 5000 && now - g_diag.t0 >= 10000;
+    show_hint(!n ? -1 : !input ? 0 : none_given ? 1 : -1);
 }
 
 }  // namespace
@@ -201,6 +358,18 @@ bool init() {
     HmdProfile p = profile();
     BWLOG("openvr: active, %dx%d per eye at %.0f Hz, IPD %.1f mm", p.render_w, p.render_h, p.refresh_hz,
           p.ipd_m * 1000);
+    // Each eye as SteamVR gives it: its four view values, where it sits and which way it is turned
+    // (yaw out or in, pitch, roll; the mod draws every eye looking straight ahead, so only its
+    // position is used: a headset whose eyes are turned would show here).
+    for (int e = 0; e < 2; ++e) {
+        const ::vr::HmdMatrix34_t m = g_sys->GetEyeToHeadTransform(e ? ::vr::Eye_Right : ::vr::Eye_Left);
+        const float deg = 57.2957795f;
+        BWLOG("openvr: %s eye: left %.3f right %.3f top %.3f bottom %.3f; at (%.1f, %.1f, %.1f) mm, turned yaw %.2f pitch %.2f "
+              "roll %.2f deg",
+              e ? "right" : "left", p.eye[e].tan_left, p.eye[e].tan_right, p.eye[e].tan_top, p.eye[e].tan_bottom, m.m[0][3] * 1000,
+              m.m[1][3] * 1000, m.m[2][3] * 1000, std::atan2(m.m[0][2], m.m[2][2]) * deg,
+              std::asin(fmaxf(-1.0f, fminf(1.0f, -m.m[1][2]))) * deg, std::atan2(m.m[1][0], m.m[1][1]) * deg);
+    }
     return true;
 }
 
@@ -426,15 +595,27 @@ void read_controllers(Controller out[2]) {
     ::vr::VRActiveActionSet_t set{};
     set.ulActionSet = g_set;
     set.ulRestrictedToDevice = ::vr::k_ulInvalidInputValueHandle;
-    if (in->UpdateActionState(&set, sizeof(set), 1) != ::vr::VRInputError_None) return;
+    const ::vr::EVRInputError ue = in->UpdateActionState(&set, sizeof(set), 1);
+    if (ue != ::vr::VRInputError_None) {
+        if (g_diag.update_errors_logged < 3) {
+            ++g_diag.update_errors_logged;
+            BWLOG("openvr: UpdateActionState failed: %d", int(ue));
+        }
+        return;
+    }
+    bool aim_on[2] = {}, trigger_on[2] = {};
+    ::vr::VRInputValueHandle_t aim_origin[2] = {::vr::k_ulInvalidInputValueHandle, ::vr::k_ulInvalidInputValueHandle};
     for (int h = 0; h < 2; ++h) {
         Controller& c = out[h];
         const auto src = g_hand_src[h];
         ::vr::InputPoseActionData_t pd{};
         if (in->GetPoseActionDataForNextFrame(g_aim, ::vr::TrackingUniverseStanding, &pd, sizeof(pd), src) ==
-                ::vr::VRInputError_None && pd.bActive && pd.pose.bPoseIsValid) {
-            c.active = true;
-            c.aim = pose_from(pd.pose.mDeviceToAbsoluteTracking);
+                ::vr::VRInputError_None && pd.bActive) {
+            aim_on[h] = true, aim_origin[h] = pd.activeOrigin;
+            if (pd.pose.bPoseIsValid) {
+                c.active = true;
+                c.aim = pose_from(pd.pose.mDeviceToAbsoluteTracking);
+            }
         }
         if (in->GetPoseActionDataForNextFrame(g_grip_pose, ::vr::TrackingUniverseStanding, &pd, sizeof(pd), src) ==
                 ::vr::VRInputError_None && pd.bActive && pd.pose.bPoseIsValid) {
@@ -444,7 +625,8 @@ void read_controllers(Controller out[2]) {
         } else
             c.grip = c.aim;
         ::vr::InputAnalogActionData_t ad{};
-        if (in->GetAnalogActionData(g_trigger, &ad, sizeof(ad), src) == ::vr::VRInputError_None) c.trigger = ad.x;
+        if (in->GetAnalogActionData(g_trigger, &ad, sizeof(ad), src) == ::vr::VRInputError_None)
+            c.trigger = ad.x, trigger_on[h] = ad.bActive;
         if (in->GetAnalogActionData(g_squeeze, &ad, sizeof(ad), src) == ::vr::VRInputError_None) c.squeeze = ad.x;
         if (in->GetAnalogActionData(g_stick, &ad, sizeof(ad), src) == ::vr::VRInputError_None)
             c.stick_x = ad.x, c.stick_y = ad.y;
@@ -459,6 +641,8 @@ void read_controllers(Controller out[2]) {
         if (in->GetSkeletalSummaryData(g_skeleton[h], ::vr::VRSummaryType_FromDevice, &sum) == ::vr::VRInputError_None)
             for (int f = 0; f < 5; ++f) c.curl[f] = sum.flFingerCurl[f];
     }
+    input_diag(aim_on, aim_origin, trigger_on, out);
+    focus_tick();
 }
 
 void haptic(int hand, float seconds, float frequency, float amplitude) {
@@ -641,8 +825,9 @@ namespace {
 ::vr::VROverlayHandle_t g_saving = ::vr::k_ulOverlayHandleInvalid;
 ULONGLONG g_saving_shown_at = 0;
 bool g_saving_up = false, g_saving_hide = false;
-// "Saving..." in white on a soft dark panel, drawn once with GDI (RGBA, top-down).
-std::vector<uint8_t> saving_picture(int w, int h) {
+// Words in white on a soft dark panel, drawn once with GDI (RGBA, top-down): "Saving...", or two
+// lines (split at '\n') for the controllers' panel.
+std::vector<uint8_t> panel_picture(int w, int h, const wchar_t* text, int font_px, bool two_lines) {
     std::vector<uint8_t> rgba(size_t(w) * h * 4, 0);
     HDC dc = CreateCompatibleDC(nullptr);
     BITMAPINFO bi{};
@@ -657,22 +842,30 @@ std::vector<uint8_t> saving_picture(int w, int h) {
     }
     HGDIOBJ old_bmp = SelectObject(dc, bmp);
     memset(bits, 0, size_t(w) * h * 4);
-    HFONT font = CreateFontW(-h * 11 / 20, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Georgia");
+    HFONT font = CreateFontW(-font_px, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Georgia");
     HGDIOBJ old_font = SelectObject(dc, font);
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, RGB(255, 255, 255));
-    RECT r{0, 0, w, h};
-    DrawTextW(dc, L"Saving\x2026", -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    if (two_lines) {  // (each line centred, the two together in the middle)
+        const wchar_t* nl = wcschr(text, L'\n');
+        const int line_h = font_px * 13 / 10, top = (h - 2 * line_h) / 2;
+        RECT r1{0, top, w, top + line_h}, r2{0, top + line_h, w, top + 2 * line_h};
+        DrawTextW(dc, text, nl ? int(nl - text) : -1, &r1, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        if (nl) DrawTextW(dc, nl + 1, -1, &r2, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    } else {
+        RECT r{0, 0, w, h};
+        DrawTextW(dc, text, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
     GdiFlush();
     const uint8_t* src = static_cast<const uint8_t*>(bits);
     for (int y = 0; y < h; ++y)
         for (int x = 0; x < w; ++x) {
             // (The panel: dark, rounder at its ends by fading out over the last eighth of its width.)
             const float edge = std::min(1.0f, std::min(float(x), float(w - 1 - x)) / (w / 8.0f));
-            const float text = src[(size_t(y) * w + x) * 4 + 1] / 255.0f;
+            const float ink = src[(size_t(y) * w + x) * 4 + 1] / 255.0f;
             const float bg = 0.55f * edge;
-            const float a = std::max(text, bg);
-            const float c = a > 0 ? text / a : 0;  // (the colour: white where the words are, dark brown elsewhere)
+            const float a = std::max(ink, bg);
+            const float c = a > 0 ? ink / a : 0;  // (the colour: white where the words are, dark brown elsewhere)
             uint8_t* d = &rgba[(size_t(y) * w + x) * 4];
             d[0] = uint8_t(20 + c * 235), d[1] = uint8_t(16 + c * 230), d[2] = uint8_t(10 + c * 210), d[3] = uint8_t(a * 255.0f);
         }
@@ -696,7 +889,7 @@ void saving_cover(bool on, float alpha, float fade_s) {
                 return;
             }
             const int w = 512, h = 128;
-            std::vector<uint8_t> pic = saving_picture(w, h);
+            std::vector<uint8_t> pic = panel_picture(w, h, L"Saving\x2026", h * 11 / 20, false);
             ov->SetOverlayRaw(g_saving, pic.data(), uint32_t(w), uint32_t(h), 4);
             ov->SetOverlayWidthInMeters(g_saving, 0.5f);
             ov->SetOverlaySortOrder(g_saving, 10);

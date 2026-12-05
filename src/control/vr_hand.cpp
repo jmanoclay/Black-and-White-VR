@@ -142,7 +142,7 @@ struct Settings {
     bool held_living_place = true;  // [hands] held_living_place: people and animals set against the palm (0: where the game holds them)  // [hands] living_grip_cm: ... and taken from this far when nothing is touched as the grip closes
     bool scoop_end = true;         // debug: end scoops when the hand leaves the pile    // a scoop ends when the hand is this far outside the pile ([hands] scoop_leave_cm)
     float catch_reach_m = 0.25f;
-    float catch_speed_m_s = 1.5f;  // ... if moving faster than this ([hands] catch_speed_cm_s)   // ... and things in flight further than that ([hands] catch_reach_cm)      // ... and bigger ones (the temple) aren't touched by the hand at all
+    float catch_speed_m_s = 1.25f;  // ... if moving faster than this ([hands] catch_speed_cm_s; 1.5 until 2026-12-03, the player's 1.25 since November made the default)   // ... and things in flight further than that ([hands] catch_reach_cm)      // ... and bigger ones (the temple) aren't touched by the hand at all
     bool two_hand = false;       // [hands] two_hand: both triggers grab the world (move, turn, scale); off: turning and moving that way was nauseating (playtest 2026-11-01)
     // [hands] two_hand_scale: pulling the hands apart or together scales the world. Off (player,
     // 2026-10-31: held things came out the wrong size at other scales): the grab moves and turns
@@ -168,7 +168,7 @@ struct Settings {
     // leash, or a miracle held in the hand.
     float shake_speed_m_s = 1.0f;
     int shake_reversals = 4;
-    float reach_m = 0.25f;      // [hands] reach_cm: the hand also grabs what is just below it, this close to the ground
+    float reach_m = 1.0f;       // [hands] reach_cm: the hand also grabs what is just below it, this close to the ground (25 cm until 2026-12-03, the player's 1 m since November made the default)
     bool ground_marker = false; // [hands] ground_marker: mark the ground point below the hand (from before touch grabbing)
     // [hands] pet: a hand on a creature strokes or slaps it without any button (the game's action
     // button is held for it; slow rubbing strokes, a fast swipe slaps, as with the mouse).
@@ -2372,7 +2372,7 @@ void configure() {
     trace::sea_solid() = paths::ini_int(L"hands", L"sea_solid", 0) != 0;
     g_set.trigger_carries = paths::ini_int(L"hands", L"trigger_carries", 1) != 0;
     g_set.touch_grab = paths::ini_int(L"hands", L"touch_grab", 1) != 0;
-    g_set.reach_m = float(paths::ini_int(L"hands", L"reach_cm", 25)) / 100.0f;
+    g_set.reach_m = float(paths::ini_int(L"hands", L"reach_cm", 100)) / 100.0f;
     g_set.ground_marker = paths::ini_int(L"hands", L"ground_marker", 0) != 0;
     g_set.pet = paths::ini_int(L"hands", L"pet", 1) != 0;
     g_set.tap = paths::ini_int(L"hands", L"tap", 1) != 0;

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Patch Notes: Black &amp; White VR Mod by Jakeypoo</title>
-<meta name="description" content="What's new in each version of Jakeypoo's free Black & White VR mod, newest first: new features, fixes and known issues. Latest: version 0.4.1.">
+<meta name="description" content="What's new in each version of Jakeypoo's free Black & White VR mod, newest first: new features, fixes and known issues. Latest: version 0.4.2.">
 <link rel="canonical" href="https://jmanoclay.github.io/Black-and-White-VR/patch-notes/">
 <meta name="theme-color" content="#16141b">
 <meta name="author" content="Jakeypoo">
@@ -14,7 +14,7 @@
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Black & White VR by Jakeypoo">
 <meta property="og:title" content="Black & White VR Mod: Patch Notes">
-<meta property="og:description" content="What's new in each version of the Black & White VR mod. Latest: version 0.4.1.">
+<meta property="og:description" content="What's new in each version of the Black & White VR mod. Latest: version 0.4.2.">
 <meta property="og:url" content="https://jmanoclay.github.io/Black-and-White-VR/patch-notes/">
 <meta property="og:image" content="https://jmanoclay.github.io/Black-and-White-VR/img/social.jpg">
 <meta name="twitter:card" content="summary_large_image">
@@ -90,10 +90,38 @@
   <div class="wrap">
     <h1>Patch notes</h1>
     <p class="lede">What's new in each version of the Black &amp; White VR mod, newest first. The installer shows these too, and offers each update as it comes out.</p>
-    <nav class="jump" aria-label="Versions"><a href="#v0.4.1">0.4.1</a><a href="#v0.4.0">0.4.0</a><a href="#v0.3.1">0.3.1</a><a href="#v0.3.0">0.3.0</a><a href="#v0.2.4">0.2.4</a><a href="#v0.2.3">0.2.3</a><a href="#v0.2.2">0.2.2</a><a href="#v0.2.1">0.2.1</a><a href="#v0.2.0">0.2.0</a><a href="#v0.1.0">0.1.0</a></nav>
+    <nav class="jump" aria-label="Versions"><a href="#v0.4.2">0.4.2</a><a href="#v0.4.1">0.4.1</a><a href="#v0.4.0">0.4.0</a><a href="#v0.3.1">0.3.1</a><a href="#v0.3.0">0.3.0</a><a href="#v0.2.4">0.2.4</a><a href="#v0.2.3">0.2.3</a><a href="#v0.2.2">0.2.2</a><a href="#v0.2.1">0.2.1</a><a href="#v0.2.0">0.2.0</a><a href="#v0.1.0">0.1.0</a></nav>
 
-<article class="release latest" id="v0.4.1">
-  <header><h2>Version 0.4.1</h2><time datetime="2026-11-29">November 29, 2026</time> <span class="tag">Latest</span></header>
+<article class="release latest" id="v0.4.2">
+  <header><h2>Version 0.4.2</h2><time datetime="2026-12-05">December 5, 2026</time> <span class="tag">Latest</span></header>
+  
+  <div class="notes">
+<h3>Steam Frame</h3>
+<ul>
+<li><strong>Steam Frame controllers have bindings of their own</strong>: the trigger, grip and thumbsticks work as on Quest controllers. A is the right A and the left d-pad down; B is the right B and the left d-pad right.</li>
+<li><strong>The view on a Steam Frame is right</strong>: it no longer sits about 30 degrees too high, or warps as you turn your head. The mod read SteamVR's upper and lower view edges the wrong way round; on the Index the two are almost the same, so it never showed there. If the picture looks worse, add <code>projection_vertical=0</code> under <code>[stereo]</code> in <code>bwvr\bwvr.ini</code> to go back, and tell us.</li>
+<li><strong>A panel says when SteamVR has the controllers</strong>, so the game gets no input from them. That happens when the game is started from the Frame's desktop view, or with SteamVR's menu open; close the menu or leave the desktop view and they work. It goes away for good once the controllers give input.</li>
+</ul>
+<h3>Improved</h3>
+<ul>
+<li><strong>The hand reaches further</strong>: it grabs things below it from up to 1 m above the ground (was 25 cm). It also catches things in the air moving faster than 1.25 m/s (was 1.5). New installs get these; if you installed before 0.4.2, set <code>reach_cm=100</code> and <code>catch_speed_cm_s=125</code> under <code>[hands]</code> in <code>bwvr\bwvr.ini</code> to have them too.</li>
+<li><strong>The log says more</strong> about the controllers and each eye's view. It says which controller is behind each hand's input, when SteamVR gives the game the controllers or keeps them, and each eye's view edges and angle.</li>
+</ul>
+<h3>Known issues</h3>
+<ul>
+<li><strong>The land can stop short at the outer edge of each eye</strong> on a headset with a view as wide as the Steam Frame's.</li>
+<li><strong>Throwing scooped food or wood from high up</strong> can now and then drop it from half a metre below your hand.</li>
+<li><strong>The hand looks see-through from behind</strong> when you look down your wrist.</li>
+<li><strong>The Welcome to VR window</strong> has small gaps in its top border.</li>
+<li><strong>Pouring food or wood from high up</strong>: the stream doesn't quite reach your hand.</li>
+<li><strong>The gravity gloves' motes</strong> can look slightly choppy.</li>
+<li><strong>Nothing can be picked up while the game is paused</strong>, as in the flat game. Press Resume on your wrist first.</li>
+</ul>
+  </div>
+</article>
+
+<article class="release" id="v0.4.1">
+  <header><h2>Version 0.4.1</h2><time datetime="2026-11-29">November 29, 2026</time></header>
   
   <div class="notes">
 <h3>Improved</h3>

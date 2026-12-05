@@ -58,7 +58,11 @@ struct Settings {
     bool level_base = false;    // false: tracking origin follows the game camera's full orientation
     bool zero_time = true;      // second eye renders with zero time increments
     int eye_height = 1865;      // rows of the final (cropped) eye image (the most the 2048 px render-target limit allows for the Index)
-    bool frozen = false;        // test determinism: no game turns, zero time increments in every pass
+    // [stereo] projection_vertical: which of SteamVR's two vertical view edges is the upper one. 1: its
+    // "bottom" value, as Valve's ComposeProjection reads them; 0: its "top" (the mod up to
+    // 0.4.1-frametest.1). The same picture on the Index; about 30 degrees apart on a Steam Frame.
+    int projection_vertical = 1;
+    bool frozen = false;       // test determinism: no game turns, zero time increments in every pass
     bool use_openvr = false;    // [vr] backend=openvr: SteamVR head pose + frame submission
     float near_m = 0.05f;       // near plane, metres from the eye (24-bit z-buffer only)
     bool anchor_hand = true;    // the laser-mode hand sits on the laser's land point
@@ -2272,12 +2276,34 @@ EyeGeometry eye_geometry(const vr::EyeOptics& o) {
     g.fov = 2.0f * std::atan(g.render_w * 0.5f / g.focal_px);
     const float cx = g.render_w * 0.5f, cy = g.render_h * 0.5f;
     g.crop.x = int(std::lround(cx + o.tan_left * g.focal_px));
-    g.crop.y = int(std::lround(cy + o.tan_top * g.focal_px));
+    // The crop's first row is the view's upper edge. SteamVR's GetProjectionRaw names its two
+    // vertical values for a view read upside down: Valve's ComposeProjection (the function's wiki
+    // page: idy = 1 / (fBottom - fTop), sy = fBottom + fTop, y up) puts the top of the screen at
+    // "bottom" (positive, above the centre) and its foot at "top" (negative, below). Read the other
+    // way, as up to 0.4.1-frametest.1, the picture was off by the difference of the two: nothing to
+    // see on the Index (-1.404 and 1.412), about 30 degrees at the middle of a Steam Frame's view
+    // (-1.744 and 1.163; a player: "the viewport warps so much when I move my head", 2026-12-04).
+    const float up = g_set.projection_vertical ? o.tan_bottom : -o.tan_top;  // (tangent of the upper edge)
+    g.crop.y = int(std::lround(cy - up * g.focal_px));
     g.crop.w = int(std::lround((o.tan_right - o.tan_left) * g.focal_px));
     g.crop.h = int(std::lround((o.tan_bottom - o.tan_top) * g.focal_px));
     g.crop.w = std::min(g.crop.w, g.render_w - g.crop.x);
     g.crop.h = std::min(g.crop.h, g.render_h - g.crop.y);
     return g;
+}
+
+// Each eye's view as the eyes will be drawn, for the log: SteamVR's four values (or the profile's)
+// and the part of the render target each eye sends, with the row straight ahead of the eye in it.
+void log_eyes(const char* from) {
+    for (int e = 0; e < 2; ++e) {
+        const vr::EyeOptics& o = g_profile.eye[e];
+        const EyeGeometry g = eye_geometry(o);
+        BWLOG("stereo: %s eye (%s): left %.3f right %.3f top %.3f bottom %.3f; sends %dx%d at (%d, %d) of %dx%d, straight "
+              "ahead %d rows down (%.0f%%); the upper edge from SteamVR's %s value",
+              e ? "right" : "left", from, o.tan_left, o.tan_right, o.tan_top, o.tan_bottom, g.crop.w, g.crop.h, g.crop.x, g.crop.y,
+              g.render_w, g.render_h, int(std::lround(g.render_h * 0.5f)) - g.crop.y,
+              g.crop.h ? 100.0f * (g.render_h * 0.5f - g.crop.y) / g.crop.h : 0.0f, g_set.projection_vertical ? "bottom" : "top");
+    }
 }
 
 // Engine camera state we overwrite per eye and restore afterwards.
@@ -2953,6 +2979,7 @@ void __fastcall process3d_detour(void* game, void*) {
             g_have_ref = false;
             BWLOG("stereo: the headset's optics from SteamVR (eye tangents L %.3f %.3f %.3f %.3f)", g_profile.eye[0].tan_left,
                   g_profile.eye[0].tan_right, g_profile.eye[0].tan_top, g_profile.eye[0].tan_bottom);
+            log_eyes("SteamVR");
         }
         if (vr::openvr::active()) {
             vr::openvr::saving_tick();
@@ -3569,6 +3596,7 @@ void configure() {
     QueryPerformanceFrequency(&g_freq);
     g_set.enabled = paths::ini_int(L"stereo", L"enabled", 1) != 0;  // (VR from launch; player, 2026-11-02)
     g_set.eye_height = paths::ini_int(L"stereo", L"eye_height", 1800);
+    g_set.projection_vertical = paths::ini_int(L"stereo", L"projection_vertical", 1);
     g_set.mirror = paths::ini_int(L"stereo", L"mirror", 1);
     g_set.second_hand = paths::ini_int(L"stereo", L"second_hand", 1) != 0;
     g_set.head_audio = paths::ini_int(L"stereo", L"head_audio", 1) != 0;
@@ -3611,6 +3639,7 @@ void configure() {
     GetPrivateProfileStringW(L"stereo", L"world_scale", L"10", buf, 64, paths::ini_file().c_str());
     g_set.world_scale = float(_wtof(buf));
     g_profile = vr::load_profile(paths::bwvr_dir() + L"hmd_profile.txt");
+    log_eyes("profile");
     wchar_t backend[32];
     GetPrivateProfileStringW(L"vr", L"backend", L"openvr", backend, 32, paths::ini_file().c_str());
     g_set.use_openvr = _wcsicmp(backend, L"openvr") == 0;
