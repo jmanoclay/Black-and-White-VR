@@ -161,12 +161,12 @@ struct Settings {
     // Size of the drawn hand: the wrist bone's axis length per world-unit-per-metre. The game
     // sizes its hand by its distance from the camera (0.005-0.006 at 10 units per metre).
     float hand_size = 0.00045f;  // (90% of 0.0005: the player's pick)
-    float pet_gain = 0.75f;      // petting: how much of the hand's motion over the creature the game's cursor makes (the game
+    float pet_gain = 0.8f;      // petting: how much of the hand's motion over the creature the game's cursor makes (the game
                                 // slaps on fast cursor motion, and a hand near the eyes crosses many pixels)
     // [hands] give: an object held up to a creature for give_dwell seconds is handed to it (the
     // game's action button on the creature while carrying; no need to let go).
     bool give = true;
-    float give_dwell = 0.35f;
+    float give_dwell = 0.5f;
     float give_margin_m = 0.10f;  // how far outside the creature's bounding sphere still counts
     bool tap = true;            // [hands] tap: touching a tappable thing (a scroll, a door) taps it; so does the laser's trigger
     bool leash_to_hand = true;  // [hands] leash_to_hand: the held leash starts at the drawn VR hand, not the game's hand
@@ -221,7 +221,7 @@ struct Settings {
     int comfort_vignette = 0;        // [hands] comfort_vignette: the view's edges darkened while moving or turning smoothly: 0 off, 1 gentle, 2 strong
     float move_scale = 1.0f;         // [hands] move_speed_percent: the left stick's speed, times this
     bool dominant_left = false;      // [hands] dominant_left: the main hand (the god hand) is the left
-    float move_speed = 1.5f;    // left stick: heights-above-ground per second ...
+    float move_speed = 1.6f;    // left stick: heights-above-ground per second ...
     float move_min_mps = 1.5f;  // ... and at least this many (player-scale) metres per second
     // [hands] follow_ground: moving with the stick, the head keeps its height above the land (as set with
     // the other stick, or by a teleport), over hills and down into valleys (player, 2026-11-13: it went
@@ -2396,7 +2396,7 @@ void configure() {
     g_set.vr_throw = paths::ini_int(L"hands", L"vr_throw", 1) != 0;
     g_set.near_enabled = paths::ini_int(L"hands", L"near_hand", 1) != 0;
     g_set.always_hand = paths::ini_int(L"hands", L"always_hand", 1) != 0;
-    g_set.hand_throw_gain = float(paths::ini_int(L"hands", L"hand_throw_gain_x10", 15)) / 10.0f;
+    g_set.hand_throw_gain = float(paths::ini_int(L"hands", L"hand_throw_gain_x10", 16)) / 10.0f;
     g_set.finger_pitch_deg = float(paths::ini_int(L"hands", L"finger_pitch_deg", 15));
     g_set.two_hand = paths::ini_int(L"hands", L"two_hand", 0) != 0;
     g_set.two_hand_scale = paths::ini_int(L"hands", L"two_hand_scale", 0) != 0;
@@ -2443,7 +2443,7 @@ void configure() {
     g_set.fist_on_grip = paths::ini_int(L"hands", L"fist_on_grip", 1) != 0;
     g_set.throw_min_speed_m_s = float(paths::ini_int(L"hands", L"throw_min_speed_cm_s", 100)) / 100.0f;
     g_set.shake_reversals = paths::ini_int(L"hands", L"shake_reversals", 4);
-    g_set.pet_gain = float(paths::ini_int(L"hands", L"pet_gain_percent", 75)) / 100.0f;
+    g_set.pet_gain = float(paths::ini_int(L"hands", L"pet_gain_percent", 80)) / 100.0f;
     g_set.pet_by_speed = paths::ini_int(L"hands", L"pet_by_speed", 1) != 0;
     // (A new key: the old slap_speed_cm_s=120 is saved in players' bwvr.ini by the menu's Back.)
     g_set.slap_m_s = float(paths::ini_int(L"hands", L"slap_swing_cm_s", 220)) / 100.0f;
@@ -8709,6 +8709,7 @@ std::vector<KindPlace> g_kind_places = {
     {L"Poo", 0.03f, 0.04f, 0.0f}, {L"Pig", 0.02f, 0.08f, 0.0f},
     {L"Rock", 0.0f, 0.06f, 0.0f},  // (2026-11-13: a rock caught up with the hand over half a second, jumping about)
     {L"Tree", TREE_OUT, TREE_FWD, TREE_UP},  // (its base from the palm: where the game held it, 2026-11-28)
+    {L"Scaffold", 0.04f, 0.0f, -0.15f},  // (the player's, as tested and signed off for 0.4.3)
 };
 constexpr KindPlace kAnimalDefault{L"", 0.02f, 0.08f, 0.0f};
 std::wstring g_cur_kind;  // the kind whose values g_set.held_living_* hold now ("" none yet)

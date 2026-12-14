@@ -456,8 +456,15 @@ constexpr SettingChange kSettingChanges[] = {
     // it from up to 1 m above the ground (was 25 cm), and catches things faster than 1.25 m/s (1.5).
     {1, L"hands", L"reach_cm", 25, 100},
     {1, L"hands", L"catch_speed_cm_s", 150, 125},
+    // 0.4.3: the values the player tested and signed off (2026-12-13): a rub this fast strokes (petting
+    // in three steps), petting's and throwing's gains, the stick's speed, the hand-over's hold.
+    {2, L"hands", L"stroke_speed_cm_s", 30, 50},
+    {2, L"hands", L"pet_gain_percent", 75, 80},
+    {2, L"hands", L"hand_throw_gain_x10", 15, 16},
+    {2, L"hands", L"move_speed_x10", 15, 16},
+    {2, L"hands", L"give_dwell_ms", 350, 500},
 };
-constexpr int kSettingsRevision = 1;
+constexpr int kSettingsRevision = 2;
 
 void update_settings() {
     const std::wstring& ini = paths::ini_file();
