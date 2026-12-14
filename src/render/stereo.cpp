@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "core/load_trace.h"
+#include "core/clock.h"
 #include "core/log.h"
 #include "core/mod.h"
 #include "core/paths.h"
@@ -1640,8 +1641,8 @@ void __fastcall generic_draw_detour(void* obj, void*) {
             const bool loop_in_hand = hand::leash_in_hand_now() || (g_loop_track.obj == obj && g_loop_track.follows);
             {   // (Why a leash mesh at the hand wasn't moved: for the player's sessions, now and then.)
                 static double why_at = -10;
-                if (dist < 5.0f && !(obj == nearest && loop_in_hand) && g_current_eye == 0 && (GetTickCount64() / 1000.0) - why_at > 5.0) {
-                    why_at = (GetTickCount64() / 1000.0);
+                if (dist < 5.0f && !(obj == nearest && loop_in_hand) && g_current_eye == 0 && clock::now_s() - why_at > 5.0) {
+                    why_at = clock::now_s();
                     BWLOG("stereo: a leash mesh %.2f from the game's wrist is left where it is (nearest %d, leash in the hand %d, follows the wrist %d)",
                           dist, obj == nearest, hand::leash_in_hand_now(), g_loop_track.obj == obj && g_loop_track.follows);
                 }
@@ -2242,6 +2243,7 @@ struct EyeGeometry {
     render::Rect crop;               // the asymmetric eye frustum inside it
     float focal_px = 0;              // pixels per unit tangent
     float fov = 0;                   // engine horizontal FOV (radians) of the symmetric frustum
+    int side = 0;                    // one pass: columns added at each side (see eye_geometry)
 };
 
 // Both eyes share one symmetric render geometry (size, focal length, FOV) covering the union of
@@ -2272,6 +2274,23 @@ EyeGeometry eye_geometry(const vr::EyeOptics& o) {
     // so a 2 px margin keeps the last drawn row/column out of the crop.
     g.render_w = (int(std::ceil(2 * tx * g.focal_px)) + 4 + 1) & ~1;
     g.render_h = (int(std::ceil(2 * ty * g.focal_px)) + 4 + 1) & ~1;
+    // One pass ([stereo] one_pass): the engine draws once, from between the eyes, and each eye's
+    // picture is that drawing moved to the eye. At its outer side an eye sees past the middle
+    // camera's view: a point Z metres off sits f * d / Z pixels further out for an eye d metres to
+    // the side, so near ground at the outer edges was never drawn and the land stopped short there,
+    // the sea behind it (a Steam Frame player's captures, 2026-12-04; 40-150 px in the harness with
+    // the Frame's view, which looks further down than the Index's, at nearer ground). The target
+    // gets enough columns more at each side for things 20 cm off, as far as the 2048 px limit
+    // allows: the engine sees wider, the eyes as sharp as before (same focal length, same crops).
+    if (g_set.one_pass) {
+        const float mid_x = 0.5f * (g_profile.eye[0].offset.x + g_profile.eye[1].offset.x);
+        float d = 0;
+        for (const vr::EyeOptics& e : g_profile.eye) d = std::max(d, std::fabs(e.offset.x - mid_x) * g_set.ipd_scale);
+        constexpr int kMaxWidth = 2048 - 4;  // (as the height comes out at the limit)
+        const int wanted = int(std::ceil(g.focal_px * d / 0.20f));
+        g.side = std::max(0, std::min(wanted, (kMaxWidth - g.render_w) / 2));
+        g.render_w += 2 * g.side;
+    }
     // The engine centres its projection on (w/2, h/2) with f = (w/2)/tan(fov/2).
     g.fov = 2.0f * std::atan(g.render_w * 0.5f / g.focal_px);
     const float cx = g.render_w * 0.5f, cy = g.render_h * 0.5f;
@@ -2299,10 +2318,11 @@ void log_eyes(const char* from) {
         const vr::EyeOptics& o = g_profile.eye[e];
         const EyeGeometry g = eye_geometry(o);
         BWLOG("stereo: %s eye (%s): left %.3f right %.3f top %.3f bottom %.3f; sends %dx%d at (%d, %d) of %dx%d, straight "
-              "ahead %d rows down (%.0f%%); the upper edge from SteamVR's %s value",
+              "ahead %d rows down (%.0f%%); the upper edge from SteamVR's %s value; %d columns more at each side for one pass",
               e ? "right" : "left", from, o.tan_left, o.tan_right, o.tan_top, o.tan_bottom, g.crop.w, g.crop.h, g.crop.x, g.crop.y,
               g.render_w, g.render_h, int(std::lround(g.render_h * 0.5f)) - g.crop.y,
-              g.crop.h ? 100.0f * (g.render_h * 0.5f - g.crop.y) / g.crop.h : 0.0f, g_set.projection_vertical ? "bottom" : "top");
+              g.crop.h ? 100.0f * (g.render_h * 0.5f - g.crop.y) / g.crop.h : 0.0f, g_set.projection_vertical ? "bottom" : "top",
+              g.side);
     }
 }
 
@@ -2914,9 +2934,7 @@ void __fastcall process3d_detour(void* game, void*) {
     }
     g_ft_last_entry = g_fm.entry;
     if (g_sway_amp != 0) {
-        LARGE_INTEGER now;
-        QueryPerformanceCounter(&now);
-        const double t = double(now.QuadPart) / double(g_freq.QuadPart);
+        const double t = clock::now_s();
         const float yaw = g_pose_ypr[0] + g_sway_amp * float(std::sin(6.283185307 * t / g_sway_period));
         g_head.rot = vr::basis_from_ypr(yaw, g_pose_ypr[1], g_pose_ypr[2]);
     }
@@ -2987,9 +3005,7 @@ void __fastcall process3d_detour(void* game, void*) {
             if (vr::openvr::wait_frame(raw)) g_head = tracking_relative(raw);
             hmd_frame = true;
             if (g_sway_amp != 0) {  // test aid: sway on top of the live pose
-                LARGE_INTEGER now;
-                QueryPerformanceCounter(&now);
-                const double t = double(now.QuadPart) / double(g_freq.QuadPart);
+                const double t = clock::now_s();
                 const float yaw = g_sway_amp * float(std::sin(6.283185307 * t / g_sway_period));
                 g_head.rot = vr::basis_from_ypr(yaw, 0, 0).compose(g_head.rot);
             }
@@ -3565,9 +3581,7 @@ void __fastcall process3d_detour(void* game, void*) {
     if (hmd_frame && !g_mirror_name.empty()) save_mirror();
     ++g_stereo_frames;
     {
-        LARGE_INTEGER now;
-        QueryPerformanceCounter(&now);
-        g_last_vr_frame_s = double(now.QuadPart) / double(g_freq.QuadPart);
+        g_last_vr_frame_s = clock::now_s();  // (compared with the video screen's times)
     }
     ++g_frame_counter;
     {
@@ -4102,11 +4116,7 @@ AutoSaveFn o_autosave = nullptr;
 bool g_autosave_ours = false;   // (the mod's own call, after the fade)
 double g_autosave_due_at = -1;  // the fade began: the save follows
 bool g_autosave_defer_test = false;  // (stereo autosave_defer 1: deferred without SteamVR too, for the harness)
-double now_seconds() {
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
-    return double(now.QuadPart) / double(g_freq.QuadPart);
-}
+double now_seconds() { return clock::now_s(); }  // (the mod's one clock: core/clock.h)
 // Would the game save now? (AutoSave's own checks: no cutscene, not multiplayer, not level 6, the
 // interval since the last autosave turn up and the game not paused (flags +0x14 & 4), or forced.)
 bool autosave_due(int force) {

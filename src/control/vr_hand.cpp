@@ -20,6 +20,7 @@
 #include "render/d3d7_trace.h"
 #include "ui/ui.h"
 #include "core/log.h"
+#include "core/clock.h"
 #include "core/paths.h"
 #include "game/bw_symbols.h"
 #include "game/engine.h"
@@ -117,6 +118,12 @@ struct Settings {
     float outside_alpha = 0.4f;    // outside the influence, where it can't act, the hand is drawn this opaque ([hands] outside_alpha_percent; 100: off)
     float tip_under_hand = 0.5f;   // the laser's diamond under the laser hand, as a part of its size ([hands] tip_under_hand_percent)
     float scoop_leave_m = 0.2f;
+    // ... or when the hand is lifted this much above the lowest it reached in the scoop (the
+    // controller's own height: real metres; [hands] scoop_lift_cm, 0: off). The pile's column
+    // reaches up to the teleport's height, so a scoop lifted straight up never left it, and opening
+    // the grip put it all down again (a player, 2026-12-12: grain dropped "if I don't move it away
+    // from the pile").
+    float scoop_lift_m = 0.3f;
     // A field or a pile is reached from this high above the ground over it: from the teleport's
     // bird's-eye height the hand scoops from it, as by the ground (player, 2026-11-07: "if you're right
     // over the field, grab it from the air as if you were close to it on the ground").
@@ -177,7 +184,22 @@ struct Settings {
     // it, and the slower one that strokes it (held a moment, so a swing on its way to a slap isn't
     // taken for a stroke). The game itself decides on the cursor's speed once a second.
     bool pet_by_speed = true;
-    float slap_m_s = 2.2f, stroke_m_s = 0.3f;  // (slap: 1.2 m/s until 2026-11-26: a slow reach slapped)
+    float slap_m_s = 2.2f, stroke_m_s = 0.5f;  // (stroke: 0.3 m/s until 2026-12-13)  // (slap: 1.2 m/s until 2026-11-26: a slow reach slapped)
+    // [hands] pet_buzz: a buzz for each stroke or slap the game makes, soft and low for a stroke, short
+    // and sharp for a slap, so one that didn't land is felt as such (a player, 2026-12-12: pets and
+    // slaps "just don't always register").
+    bool pet_buzz = true;
+    // [hands] pet_rub_buzz_pct: and a soft, steady buzz while the hand rubs the creature in the game's
+    // interaction, this strong at a rub of 0.6 m/s or more (0: none; the player, 2026-12-13: "a soft,
+    // gentle, continuous buzz" while petting).
+    float pet_rub_buzz = 0.1f;  // (20% until the player's 2026-12-13 playtest: "let's put the buzzing at 10%")
+    // [hands] pet_reach_pct: the hand pets the player's creature within this far of its middle, across,
+    // as a share of its height (and from the ground to its top). Its bounding sphere is much bigger than
+    // its body (an ape's 1.53 m across a 1.6 m creature): the hand petted it, buzzing, from well in
+    // front of it (playtest 2026-12-13). 0 (the default): its whole sphere, as before. At 30% the player
+    // lost the petting at the distance the teleport puts them, and liked the sphere better (playtest
+    // 2026-12-13, third round).
+    float pet_reach = 0.0f;
     // Player comfort settings (the pause menu's VR Options tab; 2026-11-01).
     bool turn_smooth = false;        // [hands] smooth_turn: the stick turns smoothly (off: in snaps)
     float snap_deg = 30.0f;          // [hands] snap_turn_deg
@@ -212,6 +234,14 @@ struct Settings {
     // pet it (teleport_creature_front 0: on the player's side of it, not its front).
     bool teleport_to_creature = true;
     bool teleport_creature_front = true;
+    // [hands] teleport_creature_attend: ... and has the creature stop what it is doing and turn to the
+    // player, waiting for the hand, as the flat game's action button held on the creature does (the
+    // game's own start of the interaction: the creature finishes its action and faces the camera).
+    // Held for attend_s (the hand on it pets it as ever meanwhile), or until the grip, the trigger or the
+    // teleport is used, or the hand goes off (a player, 2026-12-12; the player: "force the creature to
+    // stop what it's doing and pay attention to you").
+    bool teleport_creature_attend = true;
+    float attend_s = 5.0f;
     // [hands] scaffold_build_max_cm: a scaffold let go of up to this high above the ground is still built
     // at its blueprint (people and animals: disciple_max_m); higher, it falls. (Player, 2026-11-13:
     // buildings get big, placed from further out.)
@@ -417,13 +447,7 @@ struct HitSample {
     Vec3 p;
 };
 std::vector<HitSample> g_hit_history;
-double now_s() {
-    static LARGE_INTEGER freq{};
-    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return double(t.QuadPart) / double(freq.QuadPart);
-}
+double now_s() { return clock::now_s(); }  // (the mod's one clock: core/clock.h)
 // Throw velocity: the fastest ~60 ms of laser-point motion in the last 150 ms (people slow down
 // a little just before letting go, and the game's own estimate catches that slowdown).
 bool hit_velocity(Vec3& v, double window = 0.15) {
@@ -866,6 +890,10 @@ double g_on_own_at = -10;  // ... the player's own creature's
 double g_on_creature_at = -10;  // when the palm was last inside a creature's bounding sphere
 Vec3 g_creature_centre;         // ... and that sphere's centre
 bool g_petting = false;         // ... and so the action button is held for the player
+unsigned g_rub_buzzes = 0;      // (the rub buzz's pulses so far: the log's petting lines give it)
+double g_attend_until = -10;    // the creature was teleported to: it is held attending until then (teleport_creature_attend)
+bool g_attend_only = false;     // ... and is, the hand not on it yet: the press holds it, no stroke or slap is made
+float g_attend_blend = 0;       // the cursor from the petting point (0) to the creature's middle (1, only attending)
 bool g_tappable = false;        // the thing under the game's hand can be tapped (this frame)
 bool g_leash_target = false;    // ... or the creature on the leash can be sent to it
 bool g_on_own_creature = false; // ... or it is the player's creature (the trigger puts the leash on or off)
@@ -2179,11 +2207,14 @@ const std::vector<Tunable>& tunables() {
         {L"Scoop: reach from above (over the ground)", &g_set.scoop_height_m, nullptr, nullptr, 0.25f, 1.5f, 10.0f, L"scoop_height_cm", 100, L"%.2f m"},
         {L"Set down and disciples below (higher: things fall)", &g_set.disciple_max_m, nullptr, nullptr, 0.5f, 1.0f, 30.0f, L"disciple_max_height_cm", 100, L"%.1f m"},
         {L"Scoop: ends this far out of the pile", &g_set.scoop_leave_m, nullptr, nullptr, 0.05f, 0.0f, 1.0f, L"scoop_leave_cm", 100, L"%.0f cm", 100},
+        {L"Scoop: ends with the hand lifted", &g_set.scoop_lift_m, nullptr, nullptr, 0.05f, 0.0f, 1.0f, L"scoop_lift_cm", 100, L"%.0f cm", 100},
         {L"Catch: only things faster than", &g_set.catch_speed_m_s, nullptr, nullptr, 0.25f, 0.0f, 10.0f, L"catch_speed_cm_s", 100, L"%.2f m/s"},
         {L"Catch: reach for things in flight", &g_set.catch_reach_m, nullptr, nullptr, 0.05f, 0.0f, 1.0f, L"catch_reach_cm", 100, L"%.0f cm", 100},
         {L"Grab below the hand: reach", &g_set.reach_m, nullptr, nullptr, 0.05f, 0.0f, 1.5f, L"reach_cm", 100, L"%.0f cm", 100},
         {L"Petting: a swing this fast slaps", &g_set.slap_m_s, nullptr, nullptr, 0.1f, 0.3f, 5.0f, L"slap_swing_cm_s", 100, L"%.1f m/s"},
         {L"Petting: a rub this fast strokes", &g_set.stroke_m_s, nullptr, nullptr, 0.05f, 0.05f, 2.0f, L"stroke_speed_cm_s", 100, L"%.2f m/s"},
+        {L"Petting: how far from its body (0: its whole sphere)", &g_set.pet_reach, nullptr, nullptr, 0.05f, 0.0f, 1.0f, L"pet_reach_pct", 100, L"%.0f%% of its height", 100},
+        {L"Petting: the buzz while rubbing", &g_set.pet_rub_buzz, nullptr, nullptr, 0.05f, 0.0f, 0.6f, L"pet_rub_buzz_pct", 100, L"%.0f%%", 100},
         {L"Hand-over: hold up for", &g_set.give_dwell, nullptr, nullptr, 0.05f, 0.0f, 2.0f, L"give_dwell_ms", 1000, L"%.2f s"},
         {L"Hand-over: reach around the creature", &g_set.give_margin_m, nullptr, nullptr, 0.02f, 0.0f, 1.0f, L"give_margin_cm", 100, L"%.0f cm", 100},
         {L"Hand-over: creature takes it after at least", &g_set.give_finish_s, nullptr, nullptr, 0.1f, 0.0f, 3.0f, L"give_finish_ms", 1000, L"%.2f s"},
@@ -2390,6 +2421,10 @@ void configure() {
     g_set.glow_models = paths::ini_int(L"hands", L"glow_models", 1) != 0;
     g_set.teleport_to_creature = paths::ini_int(L"hands", L"teleport_to_creature", 1) != 0;
     g_set.teleport_creature_front = paths::ini_int(L"hands", L"teleport_creature_front", 1) != 0;
+    g_set.teleport_creature_attend = paths::ini_int(L"hands", L"teleport_creature_attend", 1) != 0;
+    g_set.pet_buzz = paths::ini_int(L"hands", L"pet_buzz", 1) != 0;
+    g_set.pet_reach = std::clamp(float(paths::ini_int(L"hands", L"pet_reach_pct", 0)) / 100.0f, 0.0f, 1.0f);
+    g_set.pet_rub_buzz = std::clamp(float(paths::ini_int(L"hands", L"pet_rub_buzz_pct", 10)) / 100.0f, 0.0f, 1.0f);
     g_set.scaffold_max_m = float(paths::ini_int(L"hands", L"scaffold_build_max_cm", 2000)) / 100.0f;
     g_set.plant_max_m = float(paths::ini_int(L"hands", L"plant_max_height_cm", 1200)) / 100.0f;
     g_set.throw_flight = paths::ini_int(L"hands", L"throw_flight", 1) != 0;
@@ -2413,7 +2448,7 @@ void configure() {
     // (A new key: the old slap_speed_cm_s=120 is saved in players' bwvr.ini by the menu's Back.)
     g_set.slap_m_s = float(paths::ini_int(L"hands", L"slap_swing_cm_s", 220)) / 100.0f;
     g_set.plant_upright_deg = float(paths::ini_int(L"hands", L"plant_upright_deg", 45));
-    g_set.stroke_m_s = float(paths::ini_int(L"hands", L"stroke_speed_cm_s", 30)) / 100.0f;
+    g_set.stroke_m_s = float(paths::ini_int(L"hands", L"stroke_speed_cm_s", 50)) / 100.0f;
     g_set.near_in = float(paths::ini_int(L"hands", L"near_in_cm", 70)) / 100.0f;
     g_set.near_out = float(paths::ini_int(L"hands", L"near_out_cm", 85)) / 100.0f;
     for (const Tunable& t : player_options())  // (the VR Options' values)
@@ -2476,6 +2511,17 @@ struct CtlVel {
     Vec3 v;
 };
 std::deque<CtlVel> g_ctl_vel;  // the dominant controller's velocity in the world (SteamVR's), the last 0.3 s
+// ... and the same with the part the head's turning gives it taken out (vb): a hand resting on the
+// creature, the player turning their body, swept through it at 2.2-2.7 m/s and slapped (playtest
+// 2026-12-13). The head's place and turning (tracking space), from locomotion().
+struct CtlVel2 {
+    double t;
+    Vec3 v, vb;
+};
+std::deque<CtlVel2> g_ctl_vel_body;
+Vec3 g_track_head{};
+float g_head_turn = 0;  // rad/s about the vertical, + as the yaw (atan2(fwd.x, fwd.z)) grows
+double g_head_turn_at = -10;
 
 // The gravity gloves' choice of a target along an aim (origin o, direction d): the liftable thing
 // nearest the aim within the cone, out to the reach, drawn (seen) and in sight; or something big to
@@ -3474,22 +3520,41 @@ struct PalmSample {
     Vec3 p;
 };
 std::deque<PalmSample> g_pet_palm;
+// The player's creature's height (world units) from its bounding sphere: the sphere's middle is at the
+// middle of the body (creatures stand upright), but its radius is much bigger than the body. 0 if unknown.
+float creature_height(const Vec3& c, float cr, float* ground_out = nullptr) {
+    // (The land itself, under the sea too: a creature standing in the shallows has its feet on the bottom; at
+    // the sea's surface it read half its height.)
+    const float g = ground_height(c.x, c.z);
+    if (ground_out) *ground_out = g;
+    return c.y > g ? std::min(2.0f * (c.y - g), 2.0f * cr) : 0.0f;
+}
 // The hand's speed for a slap: the up and down part counting for 0.6 (a hand let fall to the side after petting
-// slapped the creature; player, 2026-11-26).
+// slapped the creature; player, 2026-11-26). Moving straight away from the creature's middle doesn't count (a
+// hand pulled away fast slapped it on the way out; playtest 2026-12-13), and of the hand's own speed and its
+// speed with the head's turning taken out, the less: a body turned with the hand on the creature reads slow by
+// the second, a head turned to look about with the hand still by the first.
 float pet_slap_speed_m_s() {
     if (g_pet_speed_test >= 0) return g_pet_speed_test;
     const double now = now_s();
     float best = 0;
     const auto weigh = [](const Vec3& v) { return std::sqrt(v.x * v.x + v.z * v.z + 0.36f * v.y * v.y); };
-    if (!g_ctl_vel.empty() && now - g_ctl_vel.back().t < 0.05) {
-        for (const auto& s : g_ctl_vel)
-            if (now - s.t < 0.06) best = std::max(best, weigh(s.v));
+    Vec3 out = g_near.palm - g_creature_centre;
+    const float out_len = vr::length(out);
+    out = out_len > 1e-3f ? out * (1.0f / out_len) : Vec3{};
+    const auto not_away = [&](const Vec3& v) {
+        const float a = vr::dot(v, out);
+        return a > 0 ? v - out * a : v;
+    };
+    if (!g_ctl_vel_body.empty() && now - g_ctl_vel_body.back().t < 0.05) {
+        for (const auto& s : g_ctl_vel_body)
+            if (now - s.t < 0.06) best = std::max(best, std::min(weigh(not_away(s.v)), weigh(not_away(s.vb))));
         return best / std::max(1e-3f, g_rig_scale);
     }
     if (g_pet_palm.size() < 2) return 0;
     const double dt = g_pet_palm.back().t - g_pet_palm.front().t;
     if (dt < 0.02) return 0;
-    return weigh(g_pet_palm.back().p - g_pet_palm.front().p) / float(dt) / std::max(1e-3f, g_rig_scale);
+    return weigh(not_away(g_pet_palm.back().p - g_pet_palm.front().p)) / float(dt) / std::max(1e-3f, g_rig_scale);
 }
 float pet_hand_speed_m_s() {
     const double now = now_s();
@@ -3537,16 +3602,39 @@ void __fastcall pet_update_detour(void* self, void* edx, float dt, void* m) {
     static double aimed_at = -10;
     if (g_tp.aiming) aimed_at = now;
     const bool aiming = now - aimed_at < 0.3;
-    const bool slap = !aiming && pet_slap_speed_m_s() >= g_set.slap_m_s;
-    const bool stroke = !aiming && !slap && band_since >= 0 && now - band_since > 0.15;
+    // (Only attending, the hand not on it yet (teleport_creature_attend): the press holds the creature,
+    // neither is made.)
+    // (Nor, the hand slower than a stroke, the game's own resting stroke: it strokes once a second whatever the
+    // hand does, and a hand just held near the creature petted it, buzzing; the player wants three steps:
+    // moving the hand about is nothing, a rub strokes, a swing slaps; playtest 2026-12-13.)
+    const bool hold_only = g_attend_only || (pet_hand_speed_m_s() < g_set.stroke_m_s && pet_slap_speed_m_s() < g_set.slap_m_s);
+    const bool slap = !aiming && !hold_only && pet_slap_speed_m_s() >= g_set.slap_m_s;
+    bool stroke = !aiming && !hold_only && !slap && band_since >= 0 && now - band_since > 0.15;
     int32_t dx = cur[0] - prev[0], dy = cur[1] - prev[1];
     if (dx == 0 && dy == 0) dx = 1;
     const float s0 = game_speed(dx, dy);
-    const float target = slap ? 13.0f * r : stroke ? 7.0f * r : std::min(s0, 4.0f * r);
-    const float k = s0 > 1e-4f ? std::clamp(target / s0, 0.0f, 400.0f) : 0.0f;
     const int32_t saved[2] = {prev[0], prev[1]};
-    int32_t mine[2] = {cur[0] - int32_t(std::lround(dx * k)), cur[1] - int32_t(std::lround(dy * k))};
-    if ((slap || stroke) && mine[0] == cur[0]) mine[0] -= 1;  // (see below: the step must have a sideways part)
+    int32_t mine[2] = {prev[0], prev[1]};
+    // The step "before" is made sideways on the screen (see below: a stroke or slap needs a sideways part),
+    // its length found by halving: the least whole number of pixels at the speed wanted or over it, or the
+    // most under it. (Scaled from the cursor's own step and rounded, a stroke came out a slap: the cursor
+    // had jumped as the hand came onto a creature held attending, and 73 and 170 were made where 51 was
+    // meant; playtest 2026-12-13.) A stroke that can't be made between 5 r and 9 r isn't made.
+    if (slap || stroke || s0 >= 4.0f * r) {
+        const float target = slap ? 13.0f * r : stroke ? 7.0f * r : 4.0f * r;
+        const int32_t side = dx < 0 ? -1 : 1;
+        const auto sideways = [&](int32_t n) { return game_speed(side * n, 0); };
+        int32_t lo = 0, hi = 1;
+        while (hi < (1 << 16) && sideways(hi) < target) lo = hi, hi *= 2;
+        while (hi - lo > 1) {
+            const int32_t mid = (lo + hi) / 2;
+            if (sideways(mid) < target) lo = mid;
+            else hi = mid;
+        }
+        int32_t n = slap ? hi : !stroke ? lo : sideways(hi) < 9.0f * r ? hi : sideways(lo) >= 5.0f * r ? lo : 0;
+        if (stroke && n == 0) stroke = false;
+        mine[0] = cur[0] - side * n, mine[1] = cur[1];
+    }
     prev[0] = mine[0], prev[1] = mine[1];
     // The speed is only looked at when the cursor crossed the screen's middle (x = width / 2, from
     // TheSystem +0x18's low word) since the last update; otherwise, with the hand on the body, the
@@ -3573,9 +3661,16 @@ void __fastcall pet_update_detour(void* self, void* edx, float dt, void* m) {
         Vec3 cc;
         float cr = 0;
         void* own = own_creature();
-        if (own && bounding_sphere(own, nullptr, cc, cr) && cr > 0) {
-            const float cground = std::max(0.0f, ground_height(cc.x, cc.z));
-            const float top = std::max(cground + 1.0f, cc.y + cr);
+        if (hold_only) {
+            *hy = mine_y = ground + 3.0f * r;  // (well over the 1.1 r it strokes or slaps within, and the resting stroke)
+            made_ratio = 3.0f;
+        } else if (own && bounding_sphere(own, nullptr, cc, cr) && cr > 0) {
+            float cground = 0;
+            const float height = creature_height(cc, cr, &cground);
+            // (Against its height, not the top of its sphere: the sphere's top is far over its head, and a hand
+            // at its face read 0.4-0.5, a low or middle slap, never a high one: slaps only ever at its feet,
+            // playtests 2026-11-26 and 2026-12-13. The game: under 0.4 low, 0.7 middle, else high.)
+            const float top = height > 1.0f ? cground + height : std::max(cground + 1.0f, cc.y + cr);
             const float on_body = std::clamp((g_near.palm.y - cground) / (top - cground), 0.05f, 1.0f);
             *hy = mine_y = ground + on_body * 1.0f * r;
             made_ratio = on_body;
@@ -3586,6 +3681,12 @@ void __fastcall pet_update_detour(void* self, void* edx, float dt, void* m) {
     // (Both ways of acting set the timer +0xD0, which otherwise counts up, to 1000; the resting
     // stroke also resets +0xDC.)
     const int32_t* const d0 = IsBadReadPtr(static_cast<char*>(self) + 0xD0, 4) ? nullptr : reinterpret_cast<const int32_t*>(static_cast<char*>(self) + 0xD0);
+    // The game also strokes the part of the body its hand comes nearest to (of nine; HandStateCreature::Update
+    // 0x5B20B0 on), whatever the speed, once its timer +0xD0 is 2000 or more and the part changed: a hand moved
+    // slowly about on the creature stroked it. Under the stroke speed the timer is held at 1500 (the game adds
+    // the frame time before its check, 0x5B189C).
+    if (hold_only && d0 && !IsBadWritePtr(static_cast<char*>(self) + 0xD0, 4) && *d0 > 1500)
+        *reinterpret_cast<int32_t*>(static_cast<char*>(self) + 0xD0) = 1500;
     const int32_t d0_before = d0 ? *d0 : 0;
     o_pet_update(self, edx, dt, m);
     const bool acted = d0 && *d0 == 1000 && (d0_before > 1000 || d0_before < 960);
@@ -3593,9 +3694,13 @@ void __fastcall pet_update_detour(void* self, void* edx, float dt, void* m) {
     *sys_w = saved_w;
     const uint32_t wait_after = IsBadReadPtr(static_cast<char*>(self) + 0xDC, 4) ? 0 : *reinterpret_cast<uint32_t*>(static_cast<char*>(self) + 0xDC);
     const bool resting = wait > 1000 && wait_after < wait, by_speed = acted && !resting;
-    if (by_speed || resting)
-        BWLOG("hands: petting: the game %s the creature (the hand at %.2f m/s; the cursor's speed made %.0f, slap over %.0f; %s)",
-              by_speed && made >= 9 * r ? "slapped" : "stroked", sp, made, 9 * r, by_speed ? "by its speed" : "resting");
+    if (by_speed || resting) {
+        const bool slapped = by_speed && made >= 9 * r;
+        BWLOG("hands: petting: the game %s the creature (the hand at %.2f m/s; the cursor's speed made %.0f, slap over %.0f; %s; %u rub buzzes so far)%s",
+              slapped ? "slapped" : "stroked", sp, made, 9 * r, by_speed ? "by its speed" : "resting", g_rub_buzzes, g_attend_only ? " (only attending!)" : "");
+        // (pet_buzz: soft and low for a stroke, short and sharp for a slap.)
+        if (g_set.pet_buzz) vr::openvr::haptic(g_hand, slapped ? 0.05f : 0.08f, slapped ? 250.0f : 70.0f, slapped ? 1.0f : 0.35f);
+    }
     if (prev[0] == mine[0] && prev[1] == mine[1]) prev[0] = saved[0], prev[1] = saved[1];
     if (g_pet_log || ((slap || stroke) && wait > 1000)) {
         // (And whether the creature is in a body action, which holds a stroke or slap back while
@@ -3604,9 +3709,9 @@ void __fastcall pet_update_detour(void* self, void* edx, float dt, void* m) {
         const bool acting = reinterpret_cast<IsActFn>(0x4842D0)(lh, nullptr);
         static double logged_at = -10;
         if (g_pet_log || now - logged_at > 0.5)
-            logged_at = now, BWLOG("hands: petting: the hand at %.2f m/s -> %s (the game's cursor %.0f, made %.0f; stroke over %.0f, slap over %.0f; wait %u ms; "
-                                   "the game's hand %.2f r above the ground, made %.2f; in a body action %d)", sp, slap ? "slap" : stroke ? "stroke" : "nothing", s0,
-                                   made, 5 * r, 9 * r, wait, ratio, made_ratio, acting);
+            logged_at = now, BWLOG("hands: petting: the hand at %.2f m/s (for a slap %.2f) -> %s (the game's cursor %.0f, made %.0f; stroke over %.0f, slap over %.0f; "
+                                   "wait %u ms; the game's hand %.2f r above the ground, made %.2f; in a body action %d)", sp, pet_slap_speed_m_s(),
+                                   slap ? "slap" : stroke ? "stroke" : "nothing", s0, made, 5 * r, 9 * r, wait, ratio, made_ratio, acting);
     }
 }
 // A thrown fireball curves: UR_SideSpin::ModifyAtomCore (0x69E300, thiscall(AtomCore*); ret 4) takes a
@@ -5484,6 +5589,16 @@ void update(const Controller ctl[2], const WorldFrame& wf, const EyeView& pick_e
     {   // The controller's own velocity in the world (SteamVR's, smoothed by its tracking), kept a moment.
         if (c.has_vel) g_ctl_vel.push_back({now_s(), wf.base_rot.apply(c.grip_vel * wf.scale)});
         while (!g_ctl_vel.empty() && now_s() - g_ctl_vel.front().t > 0.3) g_ctl_vel.pop_front();
+        // (A point turning with the head at w rad/s moves at w * (r.z, 0, -r.x), r from the head.)
+        if (c.has_vel) {
+            Vec3 vb = c.grip_vel;
+            if (now_s() - g_head_turn_at < 0.1) {
+                const Vec3 rh = c.grip.pos - g_track_head;
+                vb = vb - Vec3{g_head_turn * rh.z, 0.0f, -g_head_turn * rh.x};
+            }
+            g_ctl_vel_body.push_back({now_s(), wf.base_rot.apply(c.grip_vel * wf.scale), wf.base_rot.apply(vb * wf.scale)});
+        }
+        while (!g_ctl_vel_body.empty() && now_s() - g_ctl_vel_body.front().t > 0.3) g_ctl_vel_body.pop_front();
     }
     if (g_cutscene) c.squeeze = 0;
     // (The trigger carrying: from the frame after it started, it is a fully closed grip and no
@@ -5681,7 +5796,14 @@ void update(const Controller ctl[2], const WorldFrame& wf, const EyeView& pick_e
             Vec3 oc;
             float orad = 0;
             void* own = own_creature();
-            if (on_creature && own && bounding_sphere(own, nullptr, oc, orad) && vr::length(oc - centre) < 0.5f) g_on_own_at = now;
+            if (on_creature && own && bounding_sphere(own, nullptr, oc, orad) && vr::length(oc - centre) < 0.5f) {
+                // (Only on its body: within pet_reach of its height across from its middle, up to its top.)
+                float og = 0;
+                const float h = creature_height(oc, orad, &og);
+                const float margin = g_set.touch_margin_m * wf.scale;
+                const float across = std::sqrt((g_near.palm.x - oc.x) * (g_near.palm.x - oc.x) + (g_near.palm.z - oc.z) * (g_near.palm.z - oc.z));
+                if (h <= 0 || g_set.pet_reach <= 0 || (across < g_set.pet_reach * h + margin && g_near.palm.y < og + h + margin)) g_on_own_at = now;
+            }
         }
         const bool offered = g_set.give && hand_mode && hs == kHandStateHolding && g_rmb &&
                              creature_at(g_near.palm, g_set.give_margin_m * wf.scale, centre, radius);
@@ -5732,14 +5854,66 @@ void update(const Controller ctl[2], const WorldFrame& wf, const EyeView& pick_e
             }
         }
         if (pet_wait && now - g_on_creature_at > 0.5 && now > giving_until) pet_wait = false;
+        // Attending after a teleport to it (teleport_creature_attend): petting's press is held with the
+        // game's cursor on the creature's middle for attend_s. While the hand is on it, that is petting as
+        // ever; drawn back, the attending holds the creature again. Ended early by the grip, the trigger, the
+        // teleport's aim, a hand that isn't free, a fight, or the hand more than 1.5 m off the creature.
+        // (The hand reaching it ended it, petting from there: but a hand still out from the aim was on it as
+        // it arrived, the creature turning to the player came onto a hand down at its side, and either way
+        // the creature went back to what it was doing as soon as the hand came away.)
+        if (g_attend_until > 0) {
+            Vec3 ac;
+            float ar = 0;
+            void* own = own_creature();
+            const char* why = nullptr;
+            if (now >= g_attend_until) why = "the time";
+            else if (!own || !bounding_sphere(own, nullptr, ac, ar) || ar <= 0) why = "no creature";
+            else if (!hand_mode) why = "the hand not at the controller";
+            else if (g_fight) why = "a fight";
+            else if (!(hand_free(hs) || hs == 7)) why = "the hand not free";
+            else if (g_tp.aiming) why = "the teleport aimed";
+            else if (c.squeeze > g_set.squeeze_down || c.trigger > g_set.trigger_down) why = "the grip or the trigger";
+            else if (vr::length(g_near.palm - ac) > ar + 1.5f * wf.scale) why = "the hand gone off";
+            if (why)
+                g_attend_until = -10, BWLOG("hands: attending ended: %s (the game's hand %u; the palm %.2f m from its middle, its radius %.2f m)", why, hs,
+                                            ar > 0 ? vr::length(g_near.palm - ac) / wf.scale : -1.0f, ar / wf.scale);
+            else if (!(now - g_on_own_at < 0.25)) g_creature_centre = ac;  // (the cursor goes onto its middle: see below)
+        }
+        g_attend_only = g_attend_until > now && !(now - g_on_own_at < 0.25);
+        {   // (Slid over 0.3 s, not jumped: see petting_cursor.)
+            static double last = now;
+            const float step = float(std::clamp(now - last, 0.0, 0.1)) / 0.3f;
+            last = now;
+            if (g_attend_until <= now) g_attend_blend = 0;
+            else g_attend_blend = std::clamp(g_attend_blend + (g_attend_only ? step : -step), 0.0f, 1.0f);
+        }
         // (Not while the teleport is aimed: turning with it held swung the hand through the creature, a slap;
         // player, 2026-11-26.)
-        g_petting = !g_fight && g_set.pet && hand_mode && !pet_wait && !g_tp.aiming && (hand_free(hs) || hs == 7) && now - g_on_own_at < 0.25;
+        g_petting = !g_fight && g_set.pet && hand_mode && !pet_wait && !g_tp.aiming && (hand_free(hs) || hs == 7) &&
+                    (now - g_on_own_at < 0.25 || g_attend_only);
+        // A soft, steady buzz while the hand rubs the creature in the game's interaction (pet_rub_buzz), stronger
+        // the faster up to 0.6 m/s; not at a slap's speed (its own buzz) or while only attending.
+        static double rub_next = 0;
+        if (g_set.pet_buzz && g_set.pet_rub_buzz > 0 && g_petting && !g_attend_only && hs == 7 && now >= rub_next) {
+            const float sp = pet_hand_speed_m_s();
+            if (sp >= g_set.stroke_m_s && pet_slap_speed_m_s() < g_set.slap_m_s) {
+                rub_next = now + 0.05;
+                vr::openvr::haptic(g_hand, 0.06f, 55.0f, g_set.pet_rub_buzz * std::clamp(sp / (2.0f * g_set.stroke_m_s), 0.5f, 1.0f));
+                ++g_rub_buzzes;
+            }
+        }
     }
     const bool giving = now_s() < giving_until;
+    // Petting's cursor: from the creature's middle toward the palm (pet_gain); while only attending, the
+    // middle itself. Between the two it slides over 0.3 s (g_attend_blend): it had jumped as the hand came
+    // onto the creature or away, and the game read the jump as a swipe.
+    const auto petting_cursor = [&]() {
+        const Vec3 pet_at = g_creature_centre + (g_near.palm - g_creature_centre) * g_set.pet_gain;
+        return pet_at + (g_creature_centre - pet_at) * g_attend_blend;
+    };
     Vec3 cursor_point = g_ptr.hit;
     if (g_petting) {
-        cursor_point = g_creature_centre + (g_near.palm - g_creature_centre) * g_set.pet_gain;
+        cursor_point = petting_cursor();
         g_near.ground = g_ptr.origin;
         g_near.ground.y = std::max(0.0f, ground_height(g_near.ground.x, g_near.ground.z));
     } else if (g_near.on) {
@@ -5806,9 +5980,12 @@ void update(const Controller ctl[2], const WorldFrame& wf, const EyeView& pick_e
     // picker (the line from the eye through the palm on top of it passed over it to the ground),
     // and ahead of a field's or pile's cursor below: the stone lies at a field's edge, and the field
     // under the hand took the grip, which scooped food (player, 2026-11-02).
+    // (Not while only attending: the hand down at the side by the creature's dung took the cursor off it,
+    // and the game let go of the creature as soon as it had it.)
     bool small_cursor = false;
-    if (g_near.on && g_near.blend >= 1.0f && hand_free(game_hand_state())) {
+    if (g_near.on && g_near.blend >= 1.0f && hand_free(game_hand_state()) && !g_attend_only && !(g_petting && g_attend_blend > 0)) {
         float best = 1e9f;
+        void* best_o = nullptr;
         auto look = [&](void* o) {
             if (IsBadReadPtr(o, 0x44) || o == own_creature() || living_or_tree(o) || scoopable(o) || is_store(o) ||
                 strcmp(class_name(o), ".?AVMagicFood@@") == 0)
@@ -5817,21 +5994,23 @@ void update(const Controller ctl[2], const WorldFrame& wf, const EyeView& pick_e
             float r = 0;
             if (!bounding_sphere(o, nullptr, c, r) || r <= 0 || r > g_set.touch_max_m * wf.scale) return;
             const float d = vr::length(g_near.palm - c) - r;
-            if (d < (g_set.touch_margin_m + 0.15f) * wf.scale && d < best && liftable(o)) {
-                best = d, cursor_point = c, small_cursor = true;
-                static const void* logged = nullptr;
-                if (o != logged) logged = o, BWLOG("hands: the cursor on %s %p by the palm (%.2f m out of its sphere)", class_name(o), o, d / wf.scale);
-            }
+            if (d < (g_set.touch_margin_m + 0.15f) * wf.scale && d < best && liftable(o)) best = d, best_o = o, cursor_point = c, small_cursor = true;
         };
         for_each_object_near(g_near.palm.x, g_near.palm.z, 20.0f, look);
         for (const RecentThing& t : g_recent_things)
             if (now_s() - t.at < 3.0) look(t.object);
+        // (Logged for the one chosen: logged for each that beat the one before, two side by side wrote
+        // a line each, every frame.)
+        static const void* logged = nullptr;
+        if (best_o && best_o != logged)
+            logged = best_o, BWLOG("hands: the cursor on %s %p by the palm (%.2f m out of its sphere)", class_name(best_o), best_o, best / wf.scale);
     }
     // A store's pile or a field within the scooping reach of the palm (above it): the cursor on
     // it. They lie low, so the line from the eye through the palm passed beyond them and the game
     // never saw them under the hand. Fields are in the map; a store's piles are its own
     // (StoragePit +0xC4.., read by StoragePit::GetResourcePile).
-    if (g_near.on && g_near.blend >= 1.0f && hand_free(game_hand_state()) && g_set.pile_reach_m > 0 && !small_cursor) {
+    if (g_near.on && g_near.blend >= 1.0f && hand_free(game_hand_state()) && g_set.pile_reach_m > 0 && !small_cursor && !g_attend_only &&
+        !(g_petting && g_attend_blend > 0)) {
         // (The smallest one the palm is inside wins, as for touch, else the one most under the
         // hand: horizontally nearest for its size, piles lie side by side in a store. The cursor
         // goes to its side toward the palm: a big pile's centre can be under the ground.)
@@ -5999,6 +6178,9 @@ void update(const Controller ctl[2], const WorldFrame& wf, const EyeView& pick_e
     while (!g_hit_history.empty() && g_hit_history.front().t < g_hit_history.back().t - 0.5)
         g_hit_history.erase(g_hit_history.begin());
     if (g_gg.st == GravityGlove::kPulling) cursor_point = g_gg.c;  // (the gravity gloves' pull: the game's hand goes to it)
+    // (Attending: the cursor stays on the creature's middle, whatever else is by the palm: a water
+    // miracle floating there took it, and the press never started.)
+    if (g_petting && (g_attend_only || g_attend_blend > 0)) cursor_point = petting_cursor();
     float sx, sy, Z;
     // In a cutscene the hand is the game's: the player has no control of it at all (player,
     // 2026-10-21). When the hand shows in a scene, the game is moving it to demonstrate a tutorial
@@ -6841,18 +7023,32 @@ void update(const Controller ctl[2], const WorldFrame& wf, const EyeView& pick_e
     // (Ending it with the game's own packet, 0x1C, left GInterface deaf to the hand afterwards.)
     {
         void* pile = scoop_pile();
-        Vec3 c;
+        const float hand_y = c.grip.pos.y;  // (the controller's height in the room, metres)
+        static bool lift_on = false;  // (a scoop by the hand under way: its lowest point is kept)
+        static float lowest_y = 0;
+        Vec3 pc;
         float r = 0;
-        if (pile && g_rmb && !g_scoop_done && g_set.scoop_end && g_ptr.valid && bounding_sphere(pile, nullptr, c, r)) {
-            const Vec3 at = g_near.on && g_near.blend >= 1.0f ? g_near.palm : g_ptr.hit;
+        if (pile && g_rmb && !g_scoop_done && g_set.scoop_end && g_ptr.valid && bounding_sphere(pile, nullptr, pc, r)) {
+            const bool by_hand = g_near.on && g_near.blend >= 1.0f;
+            const Vec3 at = by_hand ? g_near.palm : g_ptr.hit;
             // (Out of its column, the way it was reached: from above, the hand is far from its middle.)
-            const float flat = std::sqrt((at.x - c.x) * (at.x - c.x) + (at.z - c.z) * (at.z - c.z));
-            const float out = std::max(flat - r, at.y - scoop_top(c, r));
+            const float flat = std::sqrt((at.x - pc.x) * (at.x - pc.x) + (at.z - pc.z) * (at.z - pc.z));
+            const float out = std::max(flat - r, at.y - scoop_top(pc, r));
+            if (!by_hand) lift_on = false;
+            else if (!lift_on) lift_on = true, lowest_y = hand_y;
+            else lowest_y = std::min(lowest_y, hand_y);
+            const float lifted = lift_on ? hand_y - lowest_y : 0.0f;
             if (out > (g_set.scoop_leave_m + g_set.pile_reach_m) * wf.scale) {  // (it is reached from that far too)
                 g_scoop_done = true;
                 BWLOG("hands: scoop ended: the hand left the %s (%.2f m outside it)", class_name(pile), out / wf.scale);
                 vr::openvr::haptic(g_hand, 0.02f, 120.0f, 0.4f);
+            } else if (g_set.scoop_lift_m > 0 && lifted > g_set.scoop_lift_m) {
+                g_scoop_done = true;
+                BWLOG("hands: scoop ended: the hand lifted %.0f cm from the %s", lifted * 100.0f, class_name(pile));
+                vr::openvr::haptic(g_hand, 0.02f, 120.0f, 0.4f);
             }
+        } else {
+            lift_on = false;
         }
     }
     refresh_in_flight();
@@ -8068,6 +8264,22 @@ void draw(void* device, const EyeView& eye) {
 }
 
 WorldFrame locomotion(const Controller ctl[2], const vr::Pose& head, const WorldFrame& game, float dt) {
+    {   // The head's turning, for the hand's own speed (g_ctl_vel_body): smoothed over about 50 ms.
+        static float last_yaw = 0;
+        static double last_t = -10;
+        const double t = now_s();
+        const float yaw = std::atan2(head.rot.fwd.x, head.rot.fwd.z);
+        if (t - last_t > 0 && t - last_t < 0.1) {
+            float d = yaw - last_yaw;
+            if (d > 3.14159265f) d -= 6.2831853f;
+            if (d < -3.14159265f) d += 6.2831853f;
+            const float k = std::min(1.0f, float(t - last_t) / 0.05f);
+            g_head_turn += (d / float(t - last_t) - g_head_turn) * k;
+        } else {
+            g_head_turn = 0;
+        }
+        if (t - last_t > 0) last_yaw = yaw, last_t = t, g_track_head = head.pos, g_head_turn_at = t;
+    }
     if (!g_rig.init) {
         g_rig.pos = game.base_pos;
         g_rig.yaw_deg = std::atan2(game.base_rot.fwd.x, game.base_rot.fwd.z) / vr::kDegToRad;
@@ -8271,6 +8483,11 @@ WorldFrame locomotion(const Controller ctl[2], const vr::Pose& head, const World
                     g_tp_at = now_s();
                     BWLOG("hands: teleport: to the creature (r %.1f): %.1f units from its middle, at its middle's height %.1f", rr,
                           vr::length(Vec3{want.x - cc.x, 0, want.z - cc.z}), want.y);
+                    if (g_set.teleport_creature_attend && g_set.pet && !g_fight && hand_free(game_hand_state())) {
+                        g_attend_until = now_s() + g_set.attend_s, g_attend_blend = 1;
+                        BWLOG("hands: teleport: the creature held attending (for %.0f s; its action 0x%X, command 0x%X)",
+                              g_set.attend_s, creature_action(cr), creature_command(cr));
+                    }
                     vr::openvr::haptic(g_hand, 0.03f, 180.0f, 0.6f);
                 } else if (g_tp.valid && !g_cinema) {
                     // The head over the spot, teleport_height_m above the ground there.

@@ -22,6 +22,7 @@
 #include <MinHook.h>
 
 #include "core/log.h"
+#include "core/clock.h"
 #include "core/paths.h"
 #include "game/engine.h"
 #include "render/d3d7_trace.h"
@@ -163,13 +164,7 @@ bool g_cinema = false;
 bool g_passthrough = false;  // our own text (the hand's hints): already placed, leave it
 std::vector<uint8_t> g_scratch;
 
-double now_s() {
-    static LARGE_INTEGER freq{};
-    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return double(t.QuadPart) / double(freq.QuadPart);
-}
+double now_s() { return clock::now_s(); }  // (the mod's one clock: core/clock.h)
 // The words drawn so far in this eye pass. The game asks for the same hint more than once in a
 // frame, and (while carrying) only the later request's text reaches the screen: every request is
 // drawn, a repeated word on the line it already has.

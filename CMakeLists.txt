@@ -25,6 +25,7 @@ add_library(bwvr_ddraw SHARED
     src/proxy/ddraw.def
     src/proxy/version.rc
     src/core/log.cpp
+    src/core/clock.cpp
     src/core/paths.cpp
     src/core/exe_check.cpp
     src/core/mod.cpp

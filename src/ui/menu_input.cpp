@@ -32,6 +32,7 @@
 
 #include "control/input_inject.h"
 #include "control/vr_hand.h"
+#include "core/clock.h"
 #include "core/audio_meter.h"
 #include "core/audio_stop.h"
 #include "core/log.h"
@@ -108,13 +109,7 @@ void* g_box_was = nullptr;
 double g_down_at = 0;
 void* g_down_on = nullptr;
 
-double now_s() {
-    static LARGE_INTEGER f{};
-    if (!f.QuadPart) QueryPerformanceFrequency(&f);
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    return double(c.QuadPart) / double(f.QuadPart);
-}
+double now_s() { return clock::now_s(); }  // (the mod's one clock: core/clock.h)
 
 void __fastcall draw_all_detour(void* box, void* edx, int x, int y, int button, int dbl, int no_input) {
     void* const active = peek<void*>(kActiveBox);

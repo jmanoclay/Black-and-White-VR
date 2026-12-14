@@ -23,7 +23,7 @@ void configure();       // [stereo] section of bwvr.ini + the HMD profile
 bool install_hooks();   // detours GGame::Process3dEngine (MinHook must be initialized)
 bool active();          // the eye passes are on (VR)
 bool wants_headset();   // on, and through SteamVR (not the scripted head)
-double last_vr_frame_s();  // when the last VR (eye pass) frame was made (QueryPerformanceCounter seconds)
+double last_vr_frame_s();  // when the last VR (eye pass) frame was made (core/clock.h seconds)
 void apply_command(const std::string& line);
 // The spike watcher stops (and finishes a sample under way): the game is crashing or exiting, and a
 // thread ended between its suspend and resume would leave the game's thread suspended for good.

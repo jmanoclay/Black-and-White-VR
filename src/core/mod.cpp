@@ -16,6 +16,7 @@
 #include "core/audio_balance.h"
 #include "core/audio_meter.h"
 #include "core/audio_stop.h"
+#include "core/clock.h"
 #include "core/load_trace.h"
 #include "core/exe_check.h"
 #include "core/log.h"
@@ -108,6 +109,16 @@ LONGLONG ticks_now() {
     return now.QuadPart;
 }
 LONGLONG ticks_of_ms(double ms) { return LONGLONG(ms * 0.001 * double(g_freq.QuadPart)); }
+// a + b on the x87 at its precision now (what a time left there by the compiler comes to).
+double x87_add(double a, double b) {
+    double r;
+    __asm {
+        fld a
+        fadd b
+        fstp r
+    }
+    return r;
+}
 
 void run_command(const std::string& line) {
     std::istringstream in(line);
@@ -142,6 +153,11 @@ void run_command(const std::string& line) {
         BWLOG("harness: the hand's clock 4 ms apart: %.4f %.4f %.4f %.4f %.4f %.4f", h[0], h[1], h[2], h[3], h[4], h[5]);
         const double h0 = hand::clock_probe(), h1 = h0 + 0.01;
         BWLOG("harness: the hand's clock plus 10 ms: %.4f -> %.4f (%.1f ms)", h0, h1, (h1 - h0) * 1000.0);
+        // (10 ms added on the x87: to the counter's seconds, as the mod's times were, and to the mod's clock.)
+        const double cs = double(ticks_now()) / double(g_freq.QuadPart), ms = clock::now_s();
+        const double cs1 = x87_add(cs, 0.01), ms1 = x87_add(ms, 0.01);
+        BWLOG("harness: plus 10 ms on the x87: the counter's seconds %.4f -> %.4f (%.1f ms); the mod's clock %.4f -> %.4f (%.1f ms)", cs, cs1,
+              (cs1 - cs) * 1000.0, ms, ms1, (ms1 - ms) * 1000.0);
     } else {
         stereo::apply_command(line);
     }
@@ -424,6 +440,47 @@ LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep) {
     return g_prev_filter ? g_prev_filter(ep) : EXCEPTION_CONTINUE_SEARCH;
 }
 
+// Settings whose default changed. An update keeps the player's bwvr.ini, and one from before the
+// change still holds the old default (the shipped file had it, and the VR Options' Back writes
+// every value), so the update alone wouldn't change how the game plays. [mod] settings counts the
+// changes a bwvr.ini has had: below the latest, a value still at its old default is moved to the
+// new one, once; a value the player set to something else is kept. New installs ship with the
+// latest count. (A player build has no tuning panel: the old value there is the shipped one.)
+struct SettingChange {
+    int revision;
+    const wchar_t *section, *key;
+    int old_value, new_value;
+};
+constexpr SettingChange kSettingChanges[] = {
+    // 0.4.2: the player's grab values made the defaults (2026-12-03): the hand grabs what is below
+    // it from up to 1 m above the ground (was 25 cm), and catches things faster than 1.25 m/s (1.5).
+    {1, L"hands", L"reach_cm", 25, 100},
+    {1, L"hands", L"catch_speed_cm_s", 150, 125},
+};
+constexpr int kSettingsRevision = 1;
+
+void update_settings() {
+    const std::wstring& ini = paths::ini_file();
+    if (GetFileAttributesW(ini.c_str()) == INVALID_FILE_ATTRIBUTES) return;  // (no file: the code's defaults, the new ones)
+    const int had = paths::ini_int(L"mod", L"settings", 0);
+    if (had >= kSettingsRevision) return;
+    for (const SettingChange& c : kSettingChanges) {
+        if (c.revision <= had) continue;
+        wchar_t text[32] = {};
+        GetPrivateProfileStringW(c.section, c.key, L"", text, 32, ini.c_str());
+        if (!text[0]) continue;  // (not in the file: the new default applies)
+        const long v = wcstol(text, nullptr, 10);
+        if (v == c.old_value) {
+            WritePrivateProfileStringW(c.section, c.key, std::to_wstring(c.new_value).c_str(), ini.c_str());
+            BWLOG("settings: [%ls] %ls %d -> %d (the old default, moved to the new one)", c.section, c.key, c.old_value, c.new_value);
+        } else if (v != c.new_value) {
+            BWLOG("settings: [%ls] %ls kept at %ld (the player's own; the default is now %d)", c.section, c.key, v, c.new_value);
+        }
+    }
+    WritePrivateProfileStringW(L"mod", L"settings", std::to_wstring(kSettingsRevision).c_str(), ini.c_str());
+    BWLOG("settings: bwvr.ini brought from revision %d to %d", had, kSettingsRevision);
+}
+
 }  // namespace
 
 unsigned frame_number() { return g_frame; }
@@ -451,6 +508,7 @@ void init() {
         BWLOG("BWVR_PASSTHROUGH=dx: the game unmodified but for the DirectX version check (%s)", ok ? "hooked" : "FAILED");
         return;
     }
+    update_settings();  // (before anything reads them)
     g_prev_filter = SetUnhandledExceptionFilter(&crash_filter);
     QueryPerformanceFrequency(&g_freq);
     QueryPerformanceCounter(&g_last_live);

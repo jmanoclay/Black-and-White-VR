@@ -19,6 +19,7 @@
 #include <MinHook.h>
 
 #include "core/log.h"
+#include "core/clock.h"
 #include "core/paths.h"
 #include "render/d3d7_trace.h"
 
@@ -74,13 +75,7 @@ struct Remade {
 std::unordered_map<Surf*, Remade> g_remade;
 unsigned g_deferred = 0;
 
-double now_s() {
-    static LARGE_INTEGER freq{};
-    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return double(t.QuadPart) / double(freq.QuadPart);
-}
+double now_s() { return clock::now_s(); }  // (the mod's one clock: core/clock.h)
 
 // --- statistics for the 5-second log line ---
 unsigned g_created = 0, g_created_total = 0, g_skipped = 0, g_failed = 0;

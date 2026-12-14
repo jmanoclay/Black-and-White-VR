@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "core/log.h"
+#include "core/clock.h"
 #include "control/input_inject.h"
 #include "core/paths.h"
 #include "render/screenshot.h"
@@ -37,13 +38,7 @@ std::vector<uint8_t> g_rgba;
 void* g_playing = nullptr;
 int g_frames = 0, g_videos = 0, g_calls = 0;
 bool g_vr_failed = false;
-double now_s() {
-    static LARGE_INTEGER f{};
-    if (!f.QuadPart) QueryPerformanceFrequency(&f);
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    return double(c.QuadPart) / double(f.QuadPart);
-}
+double now_s() { return clock::now_s(); }  // (the mod's one clock: core/clock.h)
 std::vector<uint8_t> g_flat;
 bool g_flat_on = false;
 int g_flat_frames = 0;
